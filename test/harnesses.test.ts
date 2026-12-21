@@ -33,8 +33,12 @@ describe('builtins', () => {
     assert.equal(builtins.claude.env, undefined)
   })
 
+  test('codex is native: no gateway env templates, launch policy lives in src/codex.ts', () => {
+    assert.equal(builtins.codex.level, 'native')
+    assert.equal(builtins.codex.env, undefined)
+  })
+
   test('gateway harnesses point at the router gateway with a handle key', () => {
-    assert.deepEqual(builtins.codex.env, { OPENAI_BASE_URL: '{gateway}/v1', OPENAI_API_KEY: '{handle}' })
     assert.deepEqual(builtins.opencode.env, {
       AI_GATEWAY_API_KEY: '{handle}',
       VERCEL_AI_GATEWAY_BASE_URL: '{gateway}/v1/ai',
@@ -106,11 +110,9 @@ describe('envFor', () => {
     )
   })
 
-  test('codex: gateway URL + handle', () => {
+  test('codex: envFor never hands it a gateway URL or handle', () => {
     const env = envFor(builtins.codex, work, { config: { port: 4141 }, keychain: keychain() })
-    assert.equal(env.OPENAI_BASE_URL, 'http://127.0.0.1:4141/gateway/v1')
-    assert.equal(env.OPENAI_API_KEY, 'barrito:work')
-    assert.equal(env.BARRITO_IDENTITY, 'work')
+    assert.deepEqual(env, { BARRITO_IDENTITY: 'work' })
   })
 
   test('opencode: gateway URL, handle key, BARRITO_HANDLE for the config fragment', () => {
@@ -156,8 +158,8 @@ describe('envFor', () => {
   })
 
   test('port comes from config', () => {
-    const env = envFor(builtins.codex, work, { config: { port: 9999 }, keychain: keychain() })
-    assert.equal(env.OPENAI_BASE_URL, 'http://127.0.0.1:9999/gateway/v1')
+    const env = envFor(builtins.opencode, work, { config: { port: 9999 }, keychain: keychain() })
+    assert.equal(env.VERCEL_AI_GATEWAY_BASE_URL, 'http://127.0.0.1:9999/gateway/v1/ai')
   })
 
   test('{identity} template and custom harnesses from config', () => {

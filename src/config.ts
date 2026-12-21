@@ -18,7 +18,7 @@ type Obj = Record<string, unknown>
 type RawIdentity = Identity & Obj
 
 const known = ['port', 'default', 'identities', 'models', 'graft', 'harness', 'transforms']
-const idKeys = ['claude_config_dir', 'share_from', 'fallback', 'match', 'keychain', 'transforms']
+const idKeys = ['claude_config_dir', 'share_from', 'fallback', 'match', 'keychain', 'transforms', 'codex']
 const CAVEMAN = ['off', 'lite', 'full', 'ultra']
 const modelDefaults = () => ({
   include: [], exclude: [], require: ['tool-use'], max_input_price: null, pin: [], labels: {},
@@ -51,6 +51,7 @@ const strings = (v: unknown): boolean => Array.isArray(v) && v.every((x) => type
 const checkIdentity = (file: string, id: string, v: unknown): void => {
   if (!isObj(v)) throw new Error(`config ${file}: identities.${id} must be a table`)
   checkTransforms(file, `identities.${id}.transforms`, v.transforms)
+  checkCodex(file, `identities.${id}.codex`, v.codex)
   if (v.match === undefined) return
   if (!isObj(v.match)) throw new Error(`config ${file}: identities.${id}.match must be a table with remotes = ["github.com/owner/*"] and paths = ["~/Code/**"]`)
   if (v.match.remotes !== undefined && !strings(v.match.remotes)) throw new Error(`config ${file}: identities.${id}.match.remotes must be an array of strings, e.g. ["github.com/owner/*"]`)
@@ -65,6 +66,18 @@ const checkTransforms = (file: string, at: string, v: unknown): void => {
   if (v.caveman !== undefined && (typeof v.caveman !== 'string' || !CAVEMAN.includes(v.caveman))) {
     throw new Error(`config ${file}: ${at}.caveman must be one of: ${CAVEMAN.join(', ')}`)
   }
+}
+
+// [identities.<id>.codex]: missing or partial tables never imply paid Gateway access
+const checkCodex = (file: string, at: string, v: unknown): void => {
+  if (v === undefined) return
+  if (!isObj(v)) throw new Error(`config ${file}: ${at} must be a table, e.g. home = "~/.codex-personal"`)
+  if (v.home !== undefined && (typeof v.home !== 'string' || !v.home)) throw new Error(`config ${file}: ${at}.home must be a directory path, e.g. "~/.codex-personal"`)
+  if (v.mode !== undefined && v.mode !== 'subscription' && v.mode !== 'disabled') throw new Error(`config ${file}: ${at}.mode must be "subscription" or "disabled"`)
+  if (v.allow_gateway !== undefined && typeof v.allow_gateway !== 'boolean') throw new Error(`config ${file}: ${at}.allow_gateway must be true or false`)
+  const usd = v.daily_gateway_usd
+  if (usd !== undefined && (typeof usd !== 'number' || !Number.isFinite(usd) || usd < 0)) throw new Error(`config ${file}: ${at}.daily_gateway_usd must be a number of US dollars, 0 or more`)
+  if (v.gateway_model !== undefined && (typeof v.gateway_model !== 'string' || !v.gateway_model)) throw new Error(`config ${file}: ${at}.gateway_model must be a Gateway model id, e.g. "openai/gpt-5"`)
 }
 
 const checkKeychain = (file: string, id: string, v: unknown): void => {
@@ -99,6 +112,7 @@ const identity = (id: string, raw: unknown): RawIdentity => {
   merged.claude_config_dir = expand(merged.claude_config_dir)
   merged.share_from = merged.share_from === null ? null : expand(merged.share_from)
   merged.match.paths = merged.match.paths.map(expand)
+  if (merged.codex?.home) merged.codex = { ...merged.codex, home: expand(merged.codex.home) }
   return merged
 }
 
@@ -149,6 +163,7 @@ const collapseIdentity = (v: RawIdentity): RawIdentity => {
   v.claude_config_dir = collapse(v.claude_config_dir)
   v.share_from = collapseOpt(v.share_from)
   v.match.paths = v.match.paths.map(collapse)
+  if (v.codex?.home) v.codex = { ...v.codex, home: collapse(v.codex.home) }
   return v
 }
 

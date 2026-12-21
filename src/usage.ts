@@ -18,12 +18,14 @@ Tier per identity, Max 5h/7d utilization, reset times and API spend today.
 summaries.
 
   barrito status --markdown`,
-  which: `usage: barrito which [path] [--json]
+  which: `usage: barrito which [path] [--json] [--harness codex]
 
 Identity for a path and the rule that matched (env, remote, path, default).
-Defaults to the current directory.
+Defaults to the current directory. --harness codex adds the Codex home,
+provider and paid Gateway policy.
 
-  barrito which ~/Code/acme`,
+  barrito which ~/Code/acme
+  barrito which --harness codex`,
   doctor: `usage: barrito doctor [--json]
 
 Check PATH order, shims, router/service health, logins, keychain items, model
@@ -120,23 +122,34 @@ every known harness. Shims exec the real binary with its identity applied.
 
   barrito shim mybot`,
   exec: `usage: barrito exec <bin> [--] [args…]
+       barrito exec codex [--gateway] [--] [codex args…]
 
 Run any binary with its identity applied — what shims call. A single -- right
 after the bin is stripped so leading flags pass through untouched.
 
-  barrito exec claude -- -p "fix it"`,
+Codex runs on the identity's own ChatGPT login in its own CODEX_HOME
+(default ~/.codex-<identity>). It stops with a login hint instead of ever
+falling back to paid access. --gateway asks the router for a paid Vercel AI
+Gateway session; it needs codex.allow_gateway, a daily budget and a
+gateway_model in config.
+
+  barrito exec claude -- -p "fix it"
+  barrito exec codex -- login
+  barrito exec codex --gateway -- exec "review this change"`,
   env: `usage: barrito env [--shell] [--harness <name>] [path]
 
 Print the environment for a path's identity; --shell emits export lines (and
 \`exit n\` on failure) for eval. direnv users: eval "$(barrito env --shell)".
 
   barrito env --shell`,
-  logs: `usage: barrito logs [-f] [-n <lines>]
+  logs: `usage: barrito logs [-f] [-n <lines>] [--harness codex]
 
 Tail the router log — one line per request, no headers or bodies. -f follows
-(rotation-safe); -n tails fewer lines.
+(rotation-safe); -n tails fewer lines. --harness codex keeps only Codex launch
+and paid Responses lines.
 
-  barrito logs -f`,
+  barrito logs -f
+  barrito logs --harness codex -n 20`,
   serve: `usage: barrito serve [--detach]
 
 Run the router in the foreground (the service runs this). --detach backgrounds

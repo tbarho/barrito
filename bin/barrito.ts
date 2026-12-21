@@ -35,8 +35,10 @@ const main = async (): Promise<void> => {
     help()
     process.exit(2)
   }
-  // per-command help answers before config load or command import (parseArgs never sees it)
-  if (argv.includes('--help') || argv.includes('-h')) {
+  // per-command help answers before config load or command import (parseArgs never sees it);
+  // args after `--`, or after exec's <bin>, belong to the wrapped tool
+  const own = name === 'exec' ? argv.slice(0, 1) : argv.slice(0, argv.includes('--') ? argv.indexOf('--') : argv.length)
+  if (own.includes('--help') || own.includes('-h')) {
     console.log(usage[name])
     return
   }

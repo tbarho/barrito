@@ -6,6 +6,17 @@ const round = (n: number) => Math.round(n * 1e6) / 1e6
 
 type Days = Record<string, Record<string, number>>
 
+// USD for one request; cache creation is priced at 1.25 × input
+export const cost = (p: Price, usage: Usage): number => {
+  const {
+    input_tokens: input = 0,
+    output_tokens: output = 0,
+    cache_read_input_tokens: read = 0,
+    cache_creation_input_tokens: created = 0,
+  } = usage
+  return input * p.input + output * p.output + read * (p.input_cache_read ?? 0) + created * p.input * 1.25
+}
+
 export const create = ({
   prices, statePath, now = Date.now,
 }: {
@@ -52,14 +63,7 @@ export const create = ({
   const record = (id: string, model: string, usage: Usage = {}): number => {
     const p = prices(model)
     if (!p) return 0
-    const {
-      input_tokens: input = 0,
-      output_tokens: output = 0,
-      cache_read_input_tokens: read = 0,
-      cache_creation_input_tokens: created = 0,
-    } = usage
-    // cache creation is priced at 1.25 × input
-    const usd = input * p.input + output * p.output + read * (p.input_cache_read ?? 0) + created * p.input * 1.25
+    const usd = cost(p, usage)
     const key = day(now())
     const ids = days[key] ?? {}
     days = { [key]: ids } // local-midnight rollover drops old days

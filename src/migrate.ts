@@ -266,7 +266,8 @@ export const plan = (detected: Detected, answers: Answers): Action[] => {
       } catch {
         return true
       }
-      return false
+      // a pre-1.1 codex shim routed Codex to the paid Gateway; regenerate it with the managed one
+      try { return n === 'codex' && fs.readFileSync(file, 'utf8').includes('env --shell') } catch { return false }
     })
     if (missing.length) {
       actions.push({

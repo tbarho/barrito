@@ -164,7 +164,7 @@ test('status prints the table from a live /status server', async (t) => {
   const server = await statusServer()
   t.after(() => server.close())
   const c = ctx(portOf(server))
-  await statusCmd([], c)
+  await statusCmd([], c, { pathEnv: '' })
   assert.deepEqual(c.printed, [
     'IDENTITY   TIER          MAX 5H   MAX 7D   RESETS   API TODAY  TRANSFORMS',
     `work       max           62%      41%      ${hhmm(resetA)}    $0.00      —`,

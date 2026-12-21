@@ -54,6 +54,14 @@ cursor = "barrito: cursor work"     # Cursor API key (for cursor-agent only)
 # rtk = false
 # caveman = "ultra"
 
+# Codex: each identity gets its own ChatGPT login home. Paid Gateway is off unless
+# allow_gateway = true here AND the launch asks for it: barrito exec codex --gateway
+[identities.work.codex]
+home = "~/.codex-work"         # default ~/.codex-<identity>; distinct per identity
+mode = "subscription"          # or "disabled"
+allow_gateway = false
+daily_gateway_usd = 0
+
 # Identity: personal
 [identities.personal]
 claude_config_dir = "~/.claude-personal"
@@ -66,3 +74,13 @@ paths = ["~/Code/you/**", "~/personal/**"]
 [identities.personal.keychain]
 gateway = "barrito: gateway personal"
 cursor = "barrito: cursor personal"
+
+[identities.personal.codex]
+home = "~/.codex-personal"
+mode = "subscription"
+allow_gateway = false
+daily_gateway_usd = 0
+# Paid example, only after you choose to enable it (restart the router after editing):
+# allow_gateway = true
+# daily_gateway_usd = 2.00
+# gateway_model = "openai/<a Responses-capable Gateway model>"

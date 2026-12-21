@@ -1,7 +1,7 @@
 // one tiny server plays BOTH upstreams: the router tells them apart by URL
-// prefix — direct → /v1/messages, gateway → /claude-code/v1/messages and
-// /v1/chat/completions — so one port can stand in for api.anthropic.com and
-// ai-gateway.vercel.sh at the same time.
+// prefix — direct → /v1/messages, gateway → /claude-code/v1/messages,
+// /v1/chat/completions, /v1/responses and /v1/models — so one port can stand
+// in for api.anthropic.com and ai-gateway.vercel.sh at the same time.
 import http from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 
@@ -81,6 +81,19 @@ const gateway = (res: ServerResponse, buf: Buffer, anthropic: boolean): void => 
     : { id: 'chatcmpl_fake', object: 'chat.completion', model: modelOf(buf), usage: { prompt_tokens: 9, completion_tokens: 3, total_tokens: 12 } }))
 }
 
+// Responses SSE as Codex expects it; usage only on the terminal event, with cached input tokens
+const responses = (res: ServerResponse, buf: Buffer): void => {
+  const ev = (type: string, extra: Record<string, unknown>): string => `event: ${type}\ndata: ${JSON.stringify({ type, ...extra })}\n\n`
+  res.writeHead(200, { 'content-type': 'text/event-stream' })
+  res.write(ev('response.created', { response: { id: 'resp_fake', model: modelOf(buf) } }))
+  res.write(ev('response.output_text.delta', { item_id: 'm1', output_index: 0, content_index: 0, delta: 'OK' }))
+  res.end(ev('response.completed', { response: { id: 'resp_fake', model: modelOf(buf), usage: { input_tokens: 1200, input_tokens_details: { cached_tokens: 400 }, output_tokens: 180 } } }))
+}
+
+const models = {
+  data: [{ id: 'openai/e2e-model', name: 'E2E', type: 'language', pricing: { input: '0.000001', output: '0.000002', input_cache_read: '0.0000001' } }],
+}
+
 const server = http.createServer((req, res) => {
   void (async () => {
     const path = (req.url ?? '').split('?')[0] ?? ''
@@ -106,6 +119,8 @@ const server = http.createServer((req, res) => {
     if (path === '/v1/messages') return direct === '200' ? ok(res) : rejected(res)
     if (path === '/claude-code/v1/messages') return gateway(res, buf, true)
     if (path === '/v1/chat/completions') return gateway(res, buf, false)
+    if (path === '/v1/responses') return responses(res, buf)
+    if (path === '/v1/models') return json(res, 200, models)
     return json(res, 404, { error: `no fake route for ${path}` })
   })()
 })

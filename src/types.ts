@@ -44,6 +44,24 @@ export interface Identity {
   match: Match
   keychain: Partial<Record<'gateway' | 'cursor', string>> & Record<string, string>
   transforms?: Partial<TransformState>
+  codex?: Partial<CodexConfig>
+}
+
+export interface CodexConfig {
+  home: string
+  mode: 'subscription' | 'disabled'
+  allow_gateway: boolean
+  daily_gateway_usd: number
+  gateway_model?: string
+}
+
+export interface CodexLaunch {
+  identity: string
+  mode: 'subscription' | 'gateway'
+  home: string
+  env: Record<string, string>
+  unset: string[]
+  args: string[]
 }
 
 export interface ModelRules {
@@ -67,7 +85,7 @@ export interface GraftConfig {
   repos: GraftRepo[]
 }
 
-export type HarnessLevel = 'full' | 'gateway' | 'env'
+export type HarnessLevel = 'full' | 'gateway' | 'env' | 'native'
 
 export interface Harness {
   name: string
@@ -386,6 +404,7 @@ export interface StatusData extends Omit<Status, 'pid' | 'uptime' | 'identities'
   identities: Record<string, Partial<TierSnapshot>>
   transforms?: Record<string, StatusTransforms>
   rtk?: boolean
+  codex?: Record<string, { gatewayToday: number }>
 }
 
 // Claude Code statusline stdin JSON
@@ -473,6 +492,7 @@ export type UpstreamResponse = Awaited<ReturnType<Fetch>>
 export interface GatewayIdentity {
   id: string
   keychain?: { gateway?: string } & Record<string, string>
+  codex?: Partial<CodexConfig>
 }
 
 // structural slice of Config the router reads — full Config is assignable
@@ -508,8 +528,9 @@ export interface LineInfo {
   model?: string
   to?: string
   reason?: string
-  status: number
+  status: number | string
   transforms?: string
+  extra?: string
 }
 
 export interface Parsed {
@@ -532,6 +553,40 @@ export interface StartOpts {
   transforms?: Transforms
   maxBody?: number
   gate?: Gate
+  codex?: CodexRouter
+}
+
+// paid Codex Responses routing: grants are issued over the control channel, budget is fail-closed
+export interface CodexRouter {
+  secret: string
+  budget: Budget
+  prices: (model: string) => Price | null
+  grants: Map<string, Grant>
+  now: Clock
+  ttl: number
+}
+
+export interface Grant {
+  id: string
+  model: string
+  exp: number
+}
+
+export interface Tally {
+  spentMicros: number
+  reservedMicros: number
+  unknownRequests: number
+}
+
+export interface Ticket {
+  id: string
+  micros: number
+}
+
+export interface Budget {
+  reserve: (id: string, micros: number, limitMicros: number) => Ticket | 'budget_exhausted' | 'budget_unavailable'
+  settle: (ticket: Ticket, micros: number | null) => void
+  today: () => Record<string, Tally>
 }
 
 // Tiers whose snapshot may return partial entries (the router only reads what it needs);

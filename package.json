@@ -1,7 +1,7 @@
 {
   "name": "barrito",
-  "version": "1.0.0",
-  "description": "One local router, every identity. Per-repo Claude Max + Vercel AI Gateway routing for any coding agent.",
+  "version": "1.1.0",
+  "description": "One local router, every identity. Per-repo Claude Max, Codex ChatGPT logins and Vercel AI Gateway routing for any coding agent.",
   "type": "module",
   "bin": {
     "barrito": "dist/bin/barrito.js"

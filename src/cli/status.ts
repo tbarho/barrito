@@ -5,6 +5,8 @@ import { glyphs } from '../glyphs.ts'
 import * as catalog from '../catalog.ts'
 import { check, select } from '../models.ts'
 import { read as readSettings } from '../settings.ts'
+import { auth, codexOf } from '../codex.ts'
+import { realBin } from '../harnesses.ts'
 import type { Caveman, CatalogModel, ClaudeSettings, CommandCtx, Config, FetchJson, StatusData, StatusTransforms, TierSnapshot } from '../types.ts'
 
 export const port = (config: Config | null): number => Number(process.env.BARRITO_PORT ?? config?.port ?? 4141)
@@ -27,7 +29,7 @@ export const fetchJson = async (url: string, { timeout = 1000, fetch: f = fetch 
 }
 
 // → { status, data? } | null (unreachable); data is the parsed JSON of a 2xx response
-export const postJson = async (url: string, body: unknown, { timeout = 3000, fetch: f = fetch }: { timeout?: number; fetch?: FetchJson } = {}): Promise<{ status: number; data?: unknown } | null> => {
+export const postJson = async (url: string, body: unknown, { timeout = 3000, fetch: f = fetch, headers = {} }: { timeout?: number; fetch?: FetchJson; headers?: Record<string, string> } = {}): Promise<{ status: number; data?: unknown } | null> => {
   const ac = new AbortController()
   const timer = setTimeout(() => ac.abort(), timeout)
   const lose = new Promise<null>((done) => ac.signal.addEventListener('abort', () => done(null)))
@@ -35,7 +37,7 @@ export const postJson = async (url: string, body: unknown, { timeout = 3000, fet
     const res = await Promise.race([
       f(url, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...headers },
         body: JSON.stringify(body),
         signal: ac.signal,
       }),
@@ -86,6 +88,10 @@ export const parse = (v: unknown): StatusData | null => {
         compressed: num(t.compressed) ?? 0,
       }] as [string, StatusTransforms]]
     }))
+  // an older router sends no codex block: paid Codex spend is unknown there, not zero
+  const codex = isObj(v.codex)
+    ? Object.fromEntries(Object.entries(v.codex).flatMap(([id, c]) => isObj(c) && num(c.gatewayToday) !== null ? [[id, { gatewayToday: num(c.gatewayToday)! }]] : []))
+    : undefined
   return {
     pid: num(v.pid),
     uptime: num(v.uptime),
@@ -93,8 +99,35 @@ export const parse = (v: unknown): StatusData | null => {
     spend,
     transforms,
     rtk: v.rtk === true,
+    ...(codex && { codex }),
   }
 }
+
+const LOGIN = { chatgpt: 'ready', none: 'not logged in', apikey: 'API key (blocked)', unknown: 'unknown (blocked)' } as const
+
+// CODEX section: login is read locally (works with the router stopped); quota is never guessed
+export const codexTable = (config: Config, data: StatusData | null, { read }: { read?: (f: string) => string } = {}): string[] => {
+  const head = ['IDENTITY', 'PROVIDER', 'LOGIN', 'QUOTA', 'GATEWAY', 'API TODAY']
+  const rows = Object.entries(config.identities).map(([id, identity]) => {
+    const c = codexOf({ ...identity, id })
+    const off = c.mode === 'disabled'
+    const today = data?.codex?.[id]?.gatewayToday
+    return [
+      id,
+      off ? 'disabled' : 'ChatGPT',
+      off ? '—' : LOGIN[auth(c.home, read).mode],
+      off ? '—' : 'unknown',
+      c.allow_gateway ? `$${c.daily_gateway_usd.toFixed(2)}/day` : 'disabled',
+      today === undefined ? '—' : `$${today.toFixed(2)}`,
+    ]
+  })
+  const widths = head.map((h, i) => Math.max(h.length, ...rows.map((r) => (r[i] ?? '').length)) + 3)
+  const row = (cells: string[]): string => cells.map((c, i) => c.padEnd(widths[i] ?? 0)).join('').trimEnd()
+  return ['', 'CODEX', row(head), ...rows.map(row), '', 'Native subscription quota is available inside Codex.']
+}
+
+const showCodex = (config: Config, pathEnv?: string): boolean =>
+  Object.values(config.identities).some((i) => i.codex) || realBin('codex', { path: pathEnv }) !== null
 
 export const bytes = (n: number): string =>
   n < 1024 ? `${n}B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)}kB` : `${(n / 1024 / 1024).toFixed(1)}MB`
@@ -196,12 +229,13 @@ export const nudges = (
   return { missing, fresh }
 }
 
-export default async (argv: string[], ctx: CommandCtx): Promise<void> => {
+export default async (argv: string[], ctx: CommandCtx, { pathEnv }: { pathEnv?: string } = {}): Promise<void> => {
   const { values } = parseArgs({ args: argv, options: { json: { type: 'boolean' }, markdown: { type: 'boolean' } } })
   const data = await fetchJson(`${base(ctx.config)}/status`)
   if (!data) {
     if (values.markdown) return ctx.print('> barrito: router not running')
     console.error('router not running — barrito doctor')
+    if (!values.json && showCodex(ctx.config, pathEnv)) codexTable(ctx.config, null).forEach((line) => ctx.print(line))
     return ctx.exit(1)
   }
   if (values.json) return ctx.print(JSON.stringify(data, null, 2))
@@ -209,6 +243,7 @@ export default async (argv: string[], ctx: CommandCtx): Promise<void> => {
 
   table(ctx.config, parse(data), pc).forEach((line) => ctx.print(line))
   throttles(ctx.config, parse(data)).forEach((line) => ctx.print(pc.dim(line)))
+  if (showCodex(ctx.config, pathEnv)) codexTable(ctx.config, parse(data)).forEach((line) => ctx.print(line))
 
   const models = catalog.cached({ statePath: paths.state })
   if (!models) return

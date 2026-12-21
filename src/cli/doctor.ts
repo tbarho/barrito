@@ -16,6 +16,7 @@ import { rcOf } from '../detect.ts'
 import { latest, read as readManifest } from '../backup.ts'
 import { base, fetchJson, nudges, parse as parseStatus, port } from './status.ts'
 import { account } from '../claude.ts'
+import { auth, codexOf, twin } from '../codex.ts'
 import { outstanding } from '../history.ts'
 import { create } from '../ui.ts'
 import type { Term } from '../ui.ts'
@@ -71,6 +72,7 @@ const shimsPresent = (config: Config | null, pathEnv: string | undefined): Docto
     if (!fs.existsSync(file)) why = 'missing'
     else if (fs.lstatSync(file).isSymbolicLink()) why = 'not a symlink' // bins are files; only aliases link
     else if (!fs.readFileSync(file, 'utf8').includes(MARKER)) why = 'not barrito-generated'
+    else if (name === 'codex' && fs.readFileSync(file, 'utf8').includes('env --shell')) why = 'stale: bypasses Codex login policy'
     if (why) memo.push(`${h.bin} (${why})`)
     return memo
   }, [])
@@ -333,6 +335,51 @@ const historyCheck = (config: Config | null): DoctorCheck | null => {
   return { level: 'warn', text: `${n} project histor${n === 1 ? 'y lives' : 'ies live'} in another identity's dir (/resume can't see ${n === 1 ? 'it' : 'them'}) — barrito history sync` }
 }
 
+// Codex readiness is independent of Claude and Gateway keys: home isolation, login mode, paid policy
+export const codexBits = (config: Config | null, { pathEnv, exec = quiet, read }: { pathEnv?: string; exec?: Exec; read?: (f: string) => string }): DoctorCheck[] => {
+  const bin = find('codex', config)?.bin ?? 'codex'
+  const realCodex = realBin(bin, { path: pathEnv })
+  if (!realCodex || !config) return []
+  let version = ''
+  try { version = exec(realCodex, ['--version']).trim() } catch {}
+  const out: DoctorCheck[] = [version ? { level: 'ok', text: version.replace(/^codex-cli/, 'Codex CLI') } : { level: 'warn', text: `${bin} --version failed` }]
+  const legacy = config.harness?.codex
+  if (legacy?.env || legacy?.level) out.push({ level: 'fail', text: '[harness.codex] sets env/level; remove them so barrito controls Codex login and provider' })
+  const ids = Object.entries(config.identities).map(([id, i]) => ({ ...i, id }))
+  const accounts = new Map<string, string>()
+  for (const identity of ids) {
+    const c = codexOf(identity)
+    const id = identity.id
+    const other = twin(config, id)
+    if (other) {
+      out.push({ level: 'fail', text: `${id}: Codex home resolves to ${other}'s home\n  Configure a distinct identities.${id}.codex.home.` })
+      continue
+    }
+    if (c.mode === 'disabled') {
+      out.push({ level: 'ok', text: `${id}: Codex disabled` })
+      continue
+    }
+    const a = auth(c.home, read)
+    const home = tilde(c.home)
+    if (a.mode === 'chatgpt') out.push({ level: 'ok', text: `${id}: ${home}, ChatGPT login` })
+    if (a.mode === 'none') out.push({ level: 'warn', text: `${id}: no ChatGPT login in ${home}. From a ${id} repo run: barrito exec codex -- login` })
+    if (a.mode === 'apikey') out.push({ level: 'fail', text: `${id}: ${home} holds an API key login (billed separately). Run barrito exec codex -- logout, then -- login` })
+    if (a.mode === 'unknown') out.push({ level: 'fail', text: `${id}: cannot read the login mode in ${home}/auth.json. Run barrito exec codex -- login status` })
+    const file = path.join(c.home, 'auth.json')
+    try { if (fs.statSync(file).mode & 0o077) out.push({ level: 'warn', text: `${id}: ${tilde(file)} is readable by others. Run: chmod 600 ${tilde(file)}` }) } catch {}
+    const prior = a.account ? accounts.get(a.account) : undefined
+    if (prior) out.push({ level: 'warn', text: `${prior} + ${id} are logged in to the same ChatGPT account; log one out and back in with the right account` })
+    if (a.account) accounts.set(a.account, id)
+    if (c.allow_gateway && !(c.daily_gateway_usd > 0 && c.gateway_model)) out.push({ level: 'fail', text: `${id}: codex.allow_gateway needs daily_gateway_usd > 0 and gateway_model` })
+  }
+  if (ids.length > 1 && !ids.some((i) => twin(config, i.id))) out.push({ level: 'ok', text: 'Codex homes are distinct' })
+  const paid = ids.filter((i) => codexOf(i).allow_gateway).map((i) => i.id)
+  out.push(paid.length
+    ? { level: 'warn', text: `Codex paid Gateway allowed for ${paid.join(', ')} (only with barrito exec codex --gateway)` }
+    : { level: 'ok', text: 'Codex paid Gateway disabled for every identity' })
+  return out
+}
+
 export const diagnose = async (
   config: Config | null,
   {
@@ -368,6 +415,7 @@ export const diagnose = async (
 
   const shared = sharedAccount(config)
   if (shared) results.push(shared)
+  results.push(...codexBits(config, { pathEnv, exec }))
 
   const rtk = rtkCheck(config, pathEnv)
   if (rtk) results.push(rtk)

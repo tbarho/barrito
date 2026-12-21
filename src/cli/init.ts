@@ -12,6 +12,7 @@ import * as service from '../service/index.ts'
 import { cached, refresh } from '../catalog.ts'
 import { scan, runGit } from '../graft.ts'
 import { account, loginCommand } from '../claude.ts'
+import { auth, codexOf } from '../codex.ts'
 import { detect, keyringRefs, probe } from '../detect.ts'
 import type { ClaudeAccount } from '../detect.ts'
 import { create as createBackup } from '../backup.ts'
@@ -20,7 +21,7 @@ import { outstanding } from '../history.ts'
 import { create, loc, prompts, version } from '../ui.ts'
 import type { Level, Prompts } from '../ui.ts'
 import type { Action, GraftRun, ServiceIo, WriteKeychain } from '../migrate.ts'
-import type { CatalogModel, Config, Ctx, Exec, Fetch, Identity, TransformState } from '../types.ts'
+import type { CatalogModel, CodexConfig, Config, Ctx, Exec, Fetch, Identity, TransformState } from '../types.ts'
 
 const CHAIN = ['zai/glm-5.3', 'deepseek/deepseek-v4.1-flash']
 const FALLBACKS: Record<'cheap' | 'claude' | 'stop', string[]> = {
@@ -63,6 +64,7 @@ type Def = {
   match: { remotes: string[]; paths: string[] }
   keychain: { gateway?: string; cursor?: string }
   transforms?: Partial<TransformState>
+  codex?: Partial<CodexConfig>
 }
 
 const defOf = (id: string, raw: {
@@ -71,12 +73,14 @@ const defOf = (id: string, raw: {
   match?: { remotes?: string[]; paths?: string[] }
   keychain?: Record<string, string>
   transforms?: Partial<TransformState>
+  codex?: Partial<CodexConfig>
 }): Def => ({
   claude_config_dir: raw.claude_config_dir ?? `~/.claude-${id}`,
   share_from: raw.share_from ?? undefined,
   match: { remotes: raw.match?.remotes ?? [], paths: raw.match?.paths ?? [] },
   keychain: { gateway: raw.keychain?.gateway ?? '', cursor: raw.keychain?.cursor ?? '' },
   transforms: raw.transforms,
+  codex: raw.codex,
 })
 
 // a launchd plist needs a path that survives `npm cache clean` — npx runs don't
@@ -269,6 +273,7 @@ export default async (argv: string[], ctx: Ctx & { io?: Io }): Promise<void> => 
       match: { remotes: def.match.remotes, paths: def.match.paths.map(expand) },
       keychain: refFor(id, def.keychain),
       ...(def.transforms ? { transforms: def.transforms } : {}),
+      ...(def.codex ? { codex: def.codex } : {}),
     }
     return memo
   }, {})
@@ -308,6 +313,13 @@ export default async (argv: string[], ctx: Ctx & { io?: Io }): Promise<void> => 
     detected.claudeDirs.find((d) => d.dir === dir) ?? deps.account(dir)
   const signedIn = (a: ClaudeAccount): string => `${ui.mark('ok')} ${a.email ?? 'logged in'}`
 
+  // Codex keeps its own ChatGPT login per identity home; init never turns on paid Codex
+  const codexInstalled = detected.agents.some((a) => a.name === 'codex')
+  const codexRow = (identity: Identity): string => {
+    const cx = codexOf(identity)
+    const login = auth(cx.home).mode === 'chatgpt' ? `${ui.mark('ok')} ChatGPT login` : `${ui.mark('warn')} not logged in: barrito exec codex -- login (from a ${identity.id} repo)`
+    return `${short(cx.home)}  ${login}  ${c.dim(`paid Gateway ${cx.allow_gateway ? 'allowed with --gateway' : 'off'}`)}`
+  }
   let share = true
   let historiesAnswer = true
   const accounts: Record<string, string> = {}
@@ -323,6 +335,7 @@ export default async (argv: string[], ctx: Ctx & { io?: Io }): Promise<void> => 
       ['claude', `${short(identity.claude_config_dir)}  ${login.loggedIn ? signedIn(login) : `${ui.mark('bad')} not logged in`}`],
       ['gateway', secret('gateway', gateway, id)],
       ['cursor', secret('cursor', cursor, id)],
+      ...(codexInstalled ? [['codex', codexRow(identity)] as [string, string]] : []),
     ])
     const twin = login.uuid ? accounts[login.uuid] : undefined
     if (login.uuid && !twin) accounts[login.uuid] = id
