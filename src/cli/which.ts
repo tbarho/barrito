@@ -1,6 +1,6 @@
 import { parseArgs } from 'node:util'
 import { resolve } from '../identity.ts'
-import { codexOf } from '../codex.ts'
+import { auth, codexOf, gates, plan } from '../codex.ts'
 import { tilde } from '../ui.ts'
 import type { CodexConfig, CommandCtx, CommandFn } from '../types.ts'
 
@@ -29,4 +29,10 @@ export default (async (argv: string[], ctx: CommandCtx): Promise<void> => {
   ctx.print(`Home:          ${tilde(codex.home)}`)
   ctx.print(`Provider:      ${codex.mode === 'disabled' ? 'disabled' : 'ChatGPT subscription'}`)
   ctx.print(`Paid Gateway:  ${paid(codex)}`)
+  const dir = positionals[0] ?? process.cwd()
+  const p = plan({ config: ctx.config, cwd: dir, args: [] })
+  ctx.print(`Login:         ${auth(codex.home).mode}`)
+  ctx.print(`Launch:        ${p.ok ? 'ok' : `blocked (${p.reason})`}`)
+  const fix = codex.allow_gateway ? gates(r.id, codex) : null
+  if (fix) ctx.print(fix)
 }) satisfies CommandFn

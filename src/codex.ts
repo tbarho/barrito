@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { expand } from './paths.ts'
+import { expand, paths } from './paths.ts'
 import { resolve } from './identity.ts'
 import { tilde } from './ui.ts'
 import type { CodexConfig, CodexLaunch, Config, Identity, Resolution } from './types.ts'
@@ -16,7 +16,57 @@ export const UNSET = [
 
 // subcommands that manage login or print help never need a stored login
 const NO_LOGIN = new Set(['login', 'logout', 'help', 'completion', 'doctor', 'features', '-h', '--help', '-V', '--version'])
-const PROVIDER_KEY = /^(model_providers?|openai_base_url|chatgpt_base_url|cli_auth_credentials_store)\b/
+const PROVIDER_KEY = /^(model_providers?|openai_base_url|chatgpt_base_url|cli_auth_credentials_store|profiles?)\b/
+// native options that take a value; the value is never the subcommand (-p/--profile is refused before this)
+const VALUED = new Set(['-c', '--config', '-C', '--cd', '-m', '--model', '-s', '--sandbox', '-a', '--ask-for-approval', '-i', '--image'])
+
+export const subcommand = (args: string[]): string => {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i] ?? ''
+    if (VALUED.has(a)) i++
+    else if (!a.startsWith('-')) return a
+  }
+  return ''
+}
+
+// Codex login commands are identity-bound so they work from any directory
+export const loginCmd = (id: string, sub = 'login'): string => `BARRITO_IDENTITY=${id} barrito exec codex -- ${sub}`
+
+export const unknownAuth = (id: string, home: string): string =>
+  `Run: ${loginCmd(id, 'logout')}, then ${loginCmd(id)} (or inspect ${tilde(home)}/auth.json)`
+
+// every missing paid Gateway setting as one paste-ready fix, or null when the config allows paid Codex
+export const gates = (id: string, c: CodexConfig): string | null => {
+  const missing = [!c.allow_gateway && 'allow_gateway', !(c.daily_gateway_usd > 0) && 'daily_gateway_usd', !c.gateway_model && 'gateway_model'].filter(Boolean)
+  if (!missing.length) return null
+  return [
+    `barrito: paid Gateway for ${id} is missing ${missing.join(', ')}. Set in ${tilde(paths.config)}:`,
+    '',
+    `[identities.${id}.codex]`,
+    'allow_gateway = true',
+    `daily_gateway_usd = ${c.daily_gateway_usd > 0 ? c.daily_gateway_usd : 5}`,
+    `gateway_model = ${JSON.stringify(c.gateway_model ?? 'openai/gpt-5')}`,
+    '',
+    'then restart the router.',
+  ].join('\n')
+}
+
+// why an identity resolved to nothing: no config at all, or a BARRITO_IDENTITY nobody configured
+export const missing = (config: Pick<Config, 'identities'>, r: Resolution): string => {
+  const known = Object.keys(config.identities)
+  if (!known.length) return `barrito: no ${fs.existsSync(paths.config) ? 'identities in config' : 'config'} at ${tilde(paths.config)}; run barrito init`
+  if (r.rule === 'env') return `barrito: BARRITO_IDENTITY=${r.id} is not configured (known: ${known.join(', ')}); unset it`
+  return `barrito: unknown identity "${r.id}". Run barrito doctor.`
+}
+
+// ~/.codex is never used implicitly; a note when it holds a login or config no identity points at
+export const orphan = (config: Pick<Config, 'identities'>): string | null => {
+  const home = expand('~/.codex')
+  if (!['auth.json', 'config.toml'].some((f) => fs.existsSync(path.join(home, f)))) return null
+  const used = Object.entries(config.identities).some(([id, i]) => canonical(codexOf({ ...i, id }).home) === canonical(home))
+  if (used) return null
+  return `${tilde(home)} holds a Codex login or config that barrito does not use automatically. To use it for one identity, set home = "~/.codex" under [identities.<id>.codex], or copy ${tilde(home)}/config.toml into that identity's Codex home.`
+}
 
 export const codexOf = (identity: Pick<Identity, 'id' | 'codex'>): CodexConfig => ({
   mode: 'subscription',
@@ -67,6 +117,7 @@ export const inspect = (args: string[]): { error: string | null; cd: string | nu
   for (let i = 0; i < args.length; i++) {
     const a = args[i] ?? ''
     if (a === '--oss' || a === '--local-provider' || a.startsWith('--local-provider=')) return { error: `${a} selects another provider`, cd }
+    if (a === '-p' || a === '--profile' || a.startsWith('--profile=')) return { error: `${a.split('=')[0]} selects a Codex profile, which can override the provider`, cd }
     const conf = a === '-c' || a === '--config' ? args[++i] ?? '' : a.startsWith('--config=') ? a.slice(9) : a.startsWith('-c') && a.length > 2 ? a.slice(2) : null
     if (conf !== null && PROVIDER_KEY.test(conf.trim())) return { error: `-c ${conf.split('=')[0]} overrides the provider or login store`, cd }
     if (a === '-C' || a === '--cd') cd = args[++i] ?? null
@@ -105,7 +156,9 @@ export const plan = ({ config, cwd, args, gateway = false, env: penv = process.e
 
   const dir = bad.cd ? path.resolve(cwd, bad.cd) : cwd
   const r = find(dir, penv)
-  if (r.rule === 'env') {
+  const sub = subcommand(args)
+  // login/logout touch only the identity's home, so an explicit BARRITO_IDENTITY may run them from any repo
+  if (r.rule === 'env' && sub !== 'login' && sub !== 'logout') {
     // a nested launch inherits BARRITO_IDENTITY; the repo's own rules must agree with it
     const own = find(dir, { ...penv, BARRITO_IDENTITY: '' })
     if (own.rule !== 'default' && own.id !== r.id) {
@@ -113,16 +166,15 @@ export const plan = ({ config, cwd, args, gateway = false, env: penv = process.e
     }
   }
   const identity = config.identities[r.id]
-  if (!identity) return no(r.id, 'unknown_identity', `barrito: unknown identity "${r.id}". Run barrito doctor.`)
+  if (!identity) return no(r.id, 'unknown_identity', missing(config, r))
   const codex = codexOf(identity)
   if (codex.mode === 'disabled') return no(r.id, 'disabled', `barrito: Codex is disabled for ${r.id} (identities.${r.id}.codex.mode).`)
   const other = twin(config, r.id)
   if (other) return no(r.id, 'home_conflict', `barrito: ${r.id}: Codex home ${tilde(codex.home)} is also ${other}'s home.\nConfigure a distinct identities.${r.id}.codex.home.\nNo Codex session was started.`)
 
   if (gateway) {
-    if (!codex.allow_gateway) return no(r.id, 'gateway_disabled', `barrito: paid Gateway is disabled for ${r.id}.\nNo upstream request was sent.`)
-    if (!(codex.daily_gateway_usd > 0)) return no(r.id, 'no_budget', `barrito: ${r.id} has no daily paid Gateway budget (identities.${r.id}.codex.daily_gateway_usd).\nNo upstream request was sent.`)
-    if (!codex.gateway_model) return no(r.id, 'no_model', `barrito: set identities.${r.id}.codex.gateway_model to a Responses-capable Gateway model.\nNo upstream request was sent.`)
+    const fix = gates(r.id, codex)
+    if (fix) return no(r.id, !codex.allow_gateway ? 'gateway_disabled' : !(codex.daily_gateway_usd > 0) ? 'no_budget' : 'no_model', `${fix}\nNo upstream request was sent.`)
     if (r.rule === 'default') return no(r.id, 'default_identity', `barrito: ${dir} matched no identity rule (default ${r.id}); paid Gateway needs a repo that matches a remote or path rule.\nNo upstream request was sent.`)
     const port = Number(penv.BARRITO_PORT ?? config.port)
     const provider = `model_providers.barrito={name="barrito",base_url="http://127.0.0.1:${port}/v1",env_key="BARRITO_CODEX_TOKEN",wire_api="responses",supports_websockets=false}`
@@ -137,11 +189,10 @@ export const plan = ({ config, cwd, args, gateway = false, env: penv = process.e
   }
 
   const a = auth(codex.home, read).mode
-  const sub = args.find((x) => !x.startsWith('-')) ?? args[0] ?? ''
   if (!NO_LOGIN.has(sub) && !args.some((x) => NO_LOGIN.has(x) && x.startsWith('-'))) {
-    if (a === 'none') return no(r.id, 'login_required', `barrito: ${r.id} has no ChatGPT login in ${tilde(codex.home)}\nRun: barrito exec codex -- login   (headless: barrito exec codex -- login --device-auth)\nPaid Gateway was not used.`)
-    if (a === 'apikey') return no(r.id, 'apikey_login', `barrito: ${tilde(codex.home)} holds an OpenAI API key login, which is billed separately from ChatGPT.\nRun: barrito exec codex -- logout, then barrito exec codex -- login\nPaid Gateway was not used.`)
-    if (a === 'unknown') return no(r.id, 'unknown_auth', `barrito: cannot tell how ${tilde(codex.home)} is logged in, so Codex was not started.\nRun: barrito exec codex -- login status\nPaid Gateway was not used.`)
+    if (a === 'none') return no(r.id, 'login_required', `barrito: ${r.id} has no ChatGPT login in ${tilde(codex.home)}\nRun: ${loginCmd(r.id)}   (headless: ${loginCmd(r.id, 'login --device-auth')})\nPaid Gateway was not used.`)
+    if (a === 'apikey') return no(r.id, 'apikey_login', `barrito: ${tilde(codex.home)} holds an OpenAI API key login, which is billed separately from ChatGPT.\nRun: ${loginCmd(r.id, 'logout')}, then ${loginCmd(r.id)}\nPaid Gateway was not used.`)
+    if (a === 'unknown') return no(r.id, 'unknown_auth', `barrito: cannot tell how ${tilde(codex.home)} is logged in, so Codex was not started.\n${unknownAuth(r.id, codex.home)}\nPaid Gateway was not used.`)
   }
   return {
     ok: true, codex, auth: a, rule: r,

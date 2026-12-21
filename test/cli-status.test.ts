@@ -186,7 +186,7 @@ test('status with the router down exits 1 and points at doctor', async () => {
   const port = portOf(server)
   await new Promise((done) => server.close(done)) // freed port: nothing answers
   const c = ctx(port)
-  const errs = await catchErr(() => statusCmd([], c))
+  const errs = await catchErr(() => statusCmd([], c, { pathEnv: '' }))
   assert.match(errs.join('\n'), /router not running — barrito doctor/)
   assert.deepEqual(c.codes, [1])
 })
@@ -268,7 +268,7 @@ test('status nudges on missing and new models', async (t) => {
     },
     models: rules({ include: ['zai/*'] }),
   })
-  await statusCmd([], c)
+  await statusCmd([], c, { pathEnv: '' })
   assert.equal(c.printed.some((l) => l === '! 1 configured model missing from the gateway catalog → barrito doctor'), true)
   assert.equal(c.printed.some((l) => l === '! 1 new gateway models match your rules → barrito models sync'), true)
 })

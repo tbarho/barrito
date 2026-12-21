@@ -70,5 +70,5 @@ export const price = (models: CatalogModel[], id: string): Price | null => {
   const entry = models.find((m) => m.id === bare(id))
   const p = entry?.pricing
   if (!p || p.input == null || p.output == null) return null
-  return { input: Number(p.input), output: Number(p.output), input_cache_read: Number(p.input_cache_read ?? 0) }
+  return { input: Number(p.input), output: Number(p.output), input_cache_read: p.input_cache_read == null ? null : Number(p.input_cache_read) }
 }

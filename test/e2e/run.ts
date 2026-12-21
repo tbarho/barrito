@@ -294,7 +294,7 @@ const main = async (): Promise<void> => {
     writeFileSync(path.join(stubs, 'codex'), CODEX_STUB, { mode: 0o755 })
     const ciEnv: NodeJS.ProcessEnv = { ...stopEnvOf(env, files.githubEnv), PATH: `${stubs}:${process.env.PATH}`, OPENAI_API_KEY: 'sk-must-not-leak', OPENAI_BASE_URL: `${router}/gateway/v1` }
     const paidCi = await run(['exec', 'codex', '--gateway', '--', 'exec', 'hi'], ciEnv)
-    that(paidCi.code === 2 && paidCi.err.includes('paid Gateway is disabled for ci'), `(e) ci --gateway refused:\n${paidCi.err}`)
+    that(paidCi.code === 2 && paidCi.err.includes('paid Gateway for ci is missing allow_gateway'), `(e) ci --gateway refused:\n${paidCi.err}`)
     const noLogin = await run(['exec', 'codex', '--', 'exec', 'hi'], ciEnv)
     that(noLogin.code === 2 && noLogin.err.includes('no ChatGPT login') && !noLogin.out.includes('STUB'), `(e) no login stops before codex:\n${noLogin.out}${noLogin.err}`)
     const codexHome = path.join(home, '.codex-ci')

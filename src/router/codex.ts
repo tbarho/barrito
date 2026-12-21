@@ -41,7 +41,7 @@ export const policy = (identity: GatewayIdentity | undefined): string | null => 
   return null
 }
 
-const priced = (p: Price | null): p is Price => !!p && [p.input, p.output, p.input_cache_read ?? 0].every((n) => Number.isFinite(n) && n >= 0)
+const priced = (p: Price | null): p is Price => !!p && [p.input, p.output, p.input_cache_read ?? p.input].every((n) => Number.isFinite(n) && n >= 0)
 
 const control = (req: IncomingMessage, c: CodexRouter): boolean => {
   const got = Buffer.from(String(req.headers['x-barrito-control'] ?? ''))
@@ -56,8 +56,25 @@ const remaining = (c: CodexRouter, id: string, limit: number): number => {
   return Math.max(0, limit - usd((t?.spentMicros ?? 0) + (t?.reservedMicros ?? 0)))
 }
 
-const deny = (res: ServerResponse, ctx: Ctx, req: IncomingMessage, status: number, reason: string, message: string, id = '-', model = '-'): void => {
-  fail(res, status, status === 402 ? 'insufficient_quota' : status === 404 ? 'not_found_error' : 'permission_error', message)
+// the router's own view of an identity's paid Codex config, so the CLI can spot a router running an older config
+const seen = (identity: GatewayIdentity | undefined) => ({
+  allow_gateway: identity?.codex?.allow_gateway === true,
+  daily_gateway_usd: identity?.codex?.daily_gateway_usd ?? 0,
+  gateway_model: identity?.codex?.gateway_model ?? null,
+})
+
+// the smallest reservation any request makes: the output cap at the model's price
+const floor = (p: Price): number => Math.ceil(OUT_CAP * p.output * 1e6)
+
+// budgets roll over at the router's local midnight
+const reset = (now: number): string => {
+  const d = new Date(now)
+  d.setHours(24, 0, 0, 0)
+  return d.toISOString()
+}
+
+const deny = (res: ServerResponse, ctx: Ctx, req: IncomingMessage, status: number, reason: string, message: string, id = '-', model = '-', extra: Record<string, unknown> = {}): void => {
+  json(res, status, { type: 'error', error: { type: status === 402 ? 'insufficient_quota' : status === 404 ? 'not_found_error' : 'permission_error', message }, ...extra })
   line(ctx.log, ctx.t0, { id, method: req.method, path: (req.url ?? '').split('?')[0] ?? '', model, to: 'local', reason, status, extra: 'h=codex cost_usd=0.000000' })
 }
 
@@ -70,15 +87,20 @@ export const grant = async (req: IncomingMessage, res: ServerResponse, ctx: Ctx)
   const id = typeof parsed.identity === 'string' ? parsed.identity : ''
   const identity = ctx.config.identities[id]
   const why = policy(identity)
-  if (why || !identity?.codex) return deny(res, ctx, req, 403, why ?? 'gateway_disabled', `barrito: paid Codex is not allowed for ${id || '-'} (${why})`, id || '-')
+  const codex = seen(identity)
+  if (why || !identity?.codex) return deny(res, ctx, req, 403, why ?? 'gateway_disabled', `barrito: paid Codex is not allowed for ${id || '-'} (${why})`, id || '-', '-', { codex })
   const model = identity.codex.gateway_model ?? ''
-  if (!priced(c.prices(model))) return deny(res, ctx, req, 403, 'price_unknown', `barrito: no valid Gateway price for ${model}; run barrito models sync`, id, model)
+  const price = c.prices(model)
+  if (!priced(price)) return deny(res, ctx, req, 403, 'price_unknown', `barrito: no valid Gateway price for ${model}; run barrito models sync`, id, model, { codex })
   const now = c.now()
+  const limit = identity.codex.daily_gateway_usd ?? 0
+  const left = remaining(c, id, limit)
+  const min = floor(price)
+  if (left * 1e6 < min) return deny(res, ctx, req, 402, 'budget_exhausted', `barrito: ${id} has $${left.toFixed(2)} of its $${limit.toFixed(2)}/day paid Codex budget left, below one request's minimum reservation of $${usd(min).toFixed(2)}; resets ${reset(now)}`, id, model, { codex })
   for (const [t, g] of c.grants) if (g.exp <= now) c.grants.delete(t)
   const token = randomBytes(24).toString('hex')
   c.grants.set(token, { id, model, exp: now + c.ttl })
-  const limit = identity.codex.daily_gateway_usd ?? 0
-  json(res, 200, { token, model, limit, remaining: remaining(c, id, limit), expiresAt: now + c.ttl })
+  json(res, 200, { token, model, limit, remaining: left, expiresAt: now + c.ttl, codex })
   line(ctx.log, ctx.t0, { id, method: req.method, path: '/codex/grant', model, to: 'local', reason: 'grant', status: 200, extra: 'h=codex' })
 }
 
@@ -124,7 +146,7 @@ export const responses = async (req: IncomingMessage, res: ServerResponse, ctx: 
   const micros = Math.ceil((raw.length * price.input + out * price.output) * 1e6)
   const limit = identity.codex?.daily_gateway_usd ?? 0
   const ticket = c.budget.reserve(g.id, micros, Math.round(limit * 1e6))
-  if (ticket === 'budget_exhausted') return deny(res, ctx, req, 402, ticket, `barrito: ${g.id}'s paid Codex budget ($${limit.toFixed(2)}/day) cannot cover this request; no upstream request was sent`, g.id, model)
+  if (ticket === 'budget_exhausted') return deny(res, ctx, req, 402, ticket, `barrito: ${g.id}'s paid Codex budget ($${limit.toFixed(2)}/day, $${remaining(c, g.id, limit).toFixed(2)} left) cannot cover this request's $${usd(micros).toFixed(2)} reservation; resets ${reset(c.now())}; no upstream request was sent`, g.id, model)
   if (ticket === 'budget_unavailable') return deny(res, ctx, req, 402, ticket, 'barrito: Codex budget state is unreadable or could not be saved (codex-spend.json in the barrito state dir); paid requests are blocked until it is fixed and the router restarted', g.id, model)
 
   const settle = (micro: number | null): void => c.budget.settle(ticket, micro)
@@ -164,7 +186,9 @@ export const responses = async (req: IncomingMessage, res: ServerResponse, ctx: 
     tap: (chunk: Buffer) => m.push(chunk, sse),
     done: () => {
       const usage = m.done(sse)
-      const spent = usage ? cost(price, usage) : null
+      // a plain non-2xx error reply (401/429/5xx JSON) generated nothing billable; a 2xx or stream without usage stays unknown
+      const failed = !sse && (up.status < 200 || up.status >= 300)
+      const spent = usage ? cost(price, usage) : failed ? 0 : null
       settle(spent === null ? null : spent * 1e6)
       if (usage) ctx.spend.record(g.id, model, usage)
       const tokens = usage

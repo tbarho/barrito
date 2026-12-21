@@ -1,7 +1,7 @@
 import { parseArgs } from 'node:util'
 import { spawn as cpSpawn } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { mkdirSync, openSync, closeSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { mkdirSync, openSync, closeSync, readFileSync, rmSync, writeFileSync, existsSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { paths } from '../paths.ts'
 import * as keychain from '../keychain/index.ts'
@@ -102,6 +102,19 @@ export const codexPrice = (models: CatalogModel[], id: string): Price | null => 
   if (!p) return null
   const tiers = models.find((m) => m.id === catalog.bare(id))?.pricing?.input_tiers ?? []
   return { ...p, input: Math.max(p.input, ...tiers.map((t) => Number(t.cost))) }
+}
+
+// catalog.json parsed once per change (mtime + size, so the daily refresh's rename reloads it), not per request
+export const models = (statePath: string, { maxAge = DAY, now = Date.now }: { maxAge?: number; now?: () => number } = {}): (() => CatalogModel[]) => {
+  let key = ''
+  let cache: ReturnType<typeof catalog.last> = null
+  return () => {
+    let st
+    try { st = statSync(path.join(statePath, 'catalog.json')) } catch { return [] }
+    const k = `${st.mtimeMs}:${st.size}`
+    if (k !== key) [key, cache] = [k, catalog.last({ statePath })]
+    return cache && now() - cache.fetchedAt <= maxAge ? cache.data : []
+  }
 }
 
 // the control secret lets only this user's barrito processes mint paid Codex grants
@@ -275,15 +288,16 @@ export default async (argv: string[], ctx: CommandCtx, opts: ServeOpts = {}): Pr
   const log = createLog({ file: paths.logs })
   // tiers speaks (title, message, group); the desktop notifier takes its opts object
   const t = tiers.create({ config, statePath, notify: (title, message, group) => notify(title, message, { group }) })
+  const priced = models(statePath)
   const s = spend.create({
-    prices: (id: string) => catalog.price(catalog.cached({ statePath }) || [], id),
+    prices: (id: string) => catalog.price(priced(), id),
     statePath,
   })
   const tx = opts.transforms ?? transforms.create({ defaults: transformDefaults(config), statePath })
   const cx = codex.create({
     secret: controlSecret(statePath),
     budget: budget.create({ statePath }),
-    prices: (id: string) => codexPrice(catalog.cached({ statePath }) || [], id),
+    prices: (id: string) => codexPrice(priced(), id),
   })
   const kc = opts.keychain ?? keychain
 

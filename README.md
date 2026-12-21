@@ -106,7 +106,7 @@ barrito exec codex -- login status
 codex                                  # the shim runs: barrito exec codex -- "$@"
 ```
 
-Repeat the login from a work repo for the work account. Each home keeps its own login, history, project trust and settings.
+Repeat the login from a work repo for the work account, or from any directory with `BARRITO_IDENTITY=work barrito exec codex -- login`. Each home keeps its own login, history, project trust and settings.
 
 ```toml
 [identities.personal.codex]
@@ -144,7 +144,7 @@ Off by default, and it stays off unless both of these are true:
 
 Then barrito asks the router for a short-lived grant over a local control channel (a secret in the state dir, readable only by you), bound to the identity and the configured model. Codex gets a dedicated `barrito` provider pointing at `http://127.0.0.1:4141/v1` with the grant as its key; the router swaps in the identity's Vercel key and forwards `POST /v1/responses` to Vercel AI Gateway byte for byte over HTTP/SSE (no WebSocket, no transforms, no retries of billable requests). The grant is revoked when Codex exits and expires after 12 hours.
 
-The router enforces the budget, not the shim. Before forwarding, it reserves a worst-case cost (every request byte priced as an input token plus a 32k-token output cap, at the model's highest input tier), refuses with HTTP 402 when the day's budget cannot cover it, and settles to the real cost from the terminal usage (cached input tokens priced once, at the cache rate). If usage never arrives (client cancel, cut stream, upstream error) the whole reservation stays spent. Reservations left by a crashed router count as spent on restart. An unreadable or unwritable `codex-spend.json` blocks every paid request until you fix it and restart the router. Paid requests also count toward `spend.json` and `API TODAY`. This is a local estimate; set a spending limit on the Vercel team as the hard backstop.
+The router enforces the budget, not the shim. Before forwarding, it reserves a worst-case cost (every request byte priced as an input token plus a 32k-token output cap, at the model's highest input tier), refuses with HTTP 402 when the day's budget cannot cover it, and settles to the real cost from the terminal usage (cached input tokens priced once, at the cache rate, or at the input rate when the catalog lists no cache rate). If usage never arrives on a successful or streamed reply (client cancel, cut stream, connection error) the whole reservation stays spent; a plain upstream error reply (for example a 429 or 500 JSON error) costs nothing. A grant is refused when the day's remaining budget is below one request's minimum reservation, and the 402 message names the reservation and when the budget resets. Reservations left by a crashed router count as spent on restart. An unreadable or unwritable `codex-spend.json` blocks every paid request until you fix it and restart the router. The `spend.json` format is unchanged; paid Codex usage is recorded in it alongside other Gateway spend, so it also counts toward `API TODAY`. This is a local estimate; set a spending limit on the Vercel team as the hard backstop.
 
 A config change needs a router restart before a paid launch sees it. `barrito ci` never enables paid Codex, and a bare `barrito:<id>` handle (including the old `/gateway/v1/responses` route) is refused for Responses traffic.
 

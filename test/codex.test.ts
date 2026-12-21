@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 import { load, save } from '../src/config.ts'
-import { auth, canonical, codexOf, inspect, plan, twin, UNSET } from '../src/codex.ts'
+import { auth, canonical, codexOf, inspect, plan, subcommand, twin, UNSET } from '../src/codex.ts'
 import { codex as execCodex } from '../src/cli/exec.ts'
 import which from '../src/cli/which.ts'
 import logs from '../src/cli/logs.ts'
@@ -124,6 +124,17 @@ test('inspect: provider-affecting args are refused; -C/--cd names the target rep
   assert.deepEqual(inspect(['-c', 'model="o3"', 'exec', 'hi']), { error: null, cd: null })
   assert.equal(inspect(['-C', '/w/asf/x']).cd, '/w/asf/x')
   assert.equal(inspect(['--cd=/w/asf/y']).cd, '/w/asf/y')
+  // profiles can carry their own model_provider, so they cannot override the pinned one
+  for (const args of [['-p', 'work'], ['--profile', 'work'], ['--profile=work'], ['-c', 'profile="work"'], ['-c', 'profiles.work.model_provider="x"']]) {
+    assert.match(inspect(args).error ?? '', /profile/, args.join(' '))
+  }
+})
+
+test('subcommand: option values are skipped, so -m doctor is not the doctor subcommand', () => {
+  assert.equal(subcommand(['-m', 'doctor', 'exec', 'hi']), 'exec')
+  assert.equal(subcommand(['-m', 'doctor']), '')
+  assert.equal(subcommand(['-C', '/repo', 'login']), 'login')
+  assert.equal(subcommand(['--full-auto', 'resume']), 'resume')
 })
 
 // ── plan ──────────────────────────────────────────────────────────────────────
@@ -155,7 +166,7 @@ test('plan: no login, an API key login or an unknown mode stops with a fix, neve
   const none = plan({ config: config(), cwd: '/r', args: ['exec', 'hi'], who: by({ id: 'personal' }), env: {} })
   assert.ok(!none.ok)
   assert.equal(none.reason, 'login_required')
-  assert.match(none.error, /no ChatGPT login in ~\/\.codex-personal\nRun: barrito exec codex -- login/)
+  assert.match(none.error, /no ChatGPT login in ~\/\.codex-personal\nRun: BARRITO_IDENTITY=personal barrito exec codex -- login/)
   assert.match(none.error, /Paid Gateway was not used/)
   login('personal', { auth_mode: 'apikey', OPENAI_API_KEY: 'sk-x' })
   const key = plan({ config: config(), cwd: '/r', args: [], who: by({ id: 'personal' }), env: {} })
@@ -164,6 +175,19 @@ test('plan: no login, an API key login or an unknown mode stops with a fix, neve
   login('personal', { auth_mode: 'mystery' })
   const odd = plan({ config: config(), cwd: '/r', args: [], who: by({ id: 'personal' }), env: {} })
   assert.ok(!odd.ok && odd.reason === 'unknown_auth')
+  assert.match(odd.error, /Run: BARRITO_IDENTITY=personal barrito exec codex -- logout, then BARRITO_IDENTITY=personal barrito exec codex -- login \(or inspect ~\/\.codex-personal\/auth\.json\)/)
+  // an option value is not a subcommand: -m doctor still needs a login
+  const model = plan({ config: config(), cwd: '/r', args: ['-m', 'doctor'], who: by({ id: 'personal' }), env: {} })
+  assert.ok(!model.ok && model.reason === 'unknown_auth')
+})
+
+test('plan: an unknown BARRITO_IDENTITY or a missing config says which, not just "unknown identity"', () => {
+  const env = plan({ config: config(), cwd: '/r', args: [], env: { BARRITO_IDENTITY: 'nope' } })
+  assert.ok(!env.ok && env.reason === 'unknown_identity')
+  assert.equal(env.error, 'barrito: BARRITO_IDENTITY=nope is not configured (known: personal, work); unset it')
+  const none = plan({ config: { ...config(), identities: {} }, cwd: '/r', args: [], who: by({ id: 'personal' }), env: {} })
+  assert.ok(!none.ok)
+  assert.match(none.error, /^barrito: no config at .*config\.toml; run barrito init$/)
 })
 
 test('plan: login, logout, --help and --version run without a stored login', () => {
@@ -172,6 +196,12 @@ test('plan: login, logout, --help and --version run without a stored login', () 
     assert.ok(p.ok, args.join(' '))
     assert.equal(p.auth, 'none')
   }
+  // -C takes a value; login after it is still the login subcommand, from any repo when BARRITO_IDENTITY names the identity
+  const who = (_: string, env: NodeJS.ProcessEnv): Resolution => env.BARRITO_IDENTITY
+    ? { id: env.BARRITO_IDENTITY, rule: 'env', detail: 'BARRITO_IDENTITY' }
+    : { id: 'work', rule: 'path', detail: '/w/asf/**' }
+  const p = plan({ config: config(), cwd: '/r', args: ['-C', '/w/asf/x', 'login'], who, env: { BARRITO_IDENTITY: 'personal' } })
+  assert.ok(p.ok && p.launch.identity === 'personal')
 })
 
 test('plan: an inherited BARRITO_IDENTITY that contradicts the repo rules stops', () => {
@@ -215,7 +245,8 @@ test('plan --gateway: default-deny; needs allow_gateway, a budget, a model and a
     plan({ config: config({ personal: { codex } }), cwd: '/r', args: ['exec', 'hi'], gateway: true, who: by({ id: 'personal', rule }), env: {} })
   const off = run(undefined)
   assert.ok(!off.ok && off.reason === 'gateway_disabled')
-  assert.match(off.error, /paid Gateway is disabled for personal\.\nNo upstream request was sent\./)
+  // every missing gate in one paste-ready fix
+  assert.match(off.error, /^barrito: paid Gateway for personal is missing allow_gateway, daily_gateway_usd, gateway_model\. Set in .*config\.toml:\n\n\[identities\.personal\.codex\]\nallow_gateway = true\ndaily_gateway_usd = 5\ngateway_model = "openai\/gpt-5"\n\nthen restart the router\.\nNo upstream request was sent\.$/)
   assert.equal((run({ allow_gateway: true }) as { reason: string }).reason, 'no_budget')
   assert.equal((run({ allow_gateway: true, daily_gateway_usd: 2 }) as { reason: string }).reason, 'no_model')
   const ok = { allow_gateway: true, daily_gateway_usd: 2, gateway_model: 'openai/gpt-x' }
@@ -315,13 +346,38 @@ test('exec codex --gateway: a refused or missing grant never spawns Codex', asyn
     const c = ctx(gatewayConfig())
     await execCodex('codex', ['--gateway', 'exec', 'hi'], c, {
       real: '/opt/codex', env: { BARRITO_IDENTITY: 'personal' }, cwd: '/r', log: (l) => lines.push(l), secret: () => secret,
-      post: async () => reply, spawn: async () => { spawned++; return 0 },
+      post: async () => reply, spawn: async () => { spawned++; return 0 }, probe: async () => null, restart: () => 'restart-cmd',
     })
     assert.deepEqual(c.codes, [2])
     assert.equal(spawned, 0)
     assert.match(lines[0] ?? '', /\(grant_refused\) blocked/)
   }
   assert.ok(err.mock.calls.every((call) => /not authorized[\s\S]*No upstream request was sent/.test(String(call.arguments[0]))))
+  assert.match(String(err.mock.calls[0]?.arguments[0]), /the router is not running; start it: barrito serve --detach/)
+})
+
+test('exec codex --gateway: the router\'s refusal, a stale router config and an old router are each named', async (t) => {
+  const err = t.mock.method(console, 'error', () => {})
+  const go = (o: Parameters<typeof execCodex>[3]) => execCodex('codex', ['--gateway', 'exec', 'hi'], ctx(gatewayConfig()), {
+    real: '/opt/codex', env: { BARRITO_IDENTITY: 'personal' }, cwd: '/r', log: () => {}, secret: () => 'ctl', spawn: async () => 0, restart: () => 'restart-cmd', ...o,
+  })
+  const codex = { allow_gateway: false, daily_gateway_usd: 0, gateway_model: null }
+  await go({ post: async () => ({ status: 403, data: { error: { message: 'barrito: paid Codex is not allowed for personal (gateway_disabled)' }, codex } }) })
+  const refused = String(err.mock.calls.at(-1)?.arguments[0])
+  assert.match(refused, /not authorized: paid Codex is not allowed for personal \(gateway_disabled\)/)
+  assert.match(refused, /the router is running an older config .*; restart it: restart-cmd/)
+  await go({ secret: () => null, probe: async () => ({ ok: true }) })
+  assert.match(String(err.mock.calls.at(-1)?.arguments[0]), /predates paid Codex support or lost its control secret; restart it: restart-cmd/)
+})
+
+test('exec codex: --gateway after -- is refused with the right order', async (t) => {
+  const err = t.mock.method(console, 'error', () => {})
+  let spawned = 0
+  const c = ctx(gatewayConfig())
+  await execCodex('codex', ['--', '--gateway', 'exec'], c, { real: '/opt/codex', env: {}, cwd: '/r', log: () => {}, spawn: async () => { spawned++; return 0 } })
+  assert.deepEqual(c.codes, [2])
+  assert.equal(spawned, 0)
+  assert.equal(err.mock.calls[0]?.arguments[0], 'barrito: --gateway is a barrito flag; run: barrito exec codex --gateway -- <args>')
 })
 
 test('managed shim and barrito exec codex share one entrypoint: the shim forwards args verbatim after --', () => {
@@ -357,6 +413,8 @@ test('which --harness codex reports home, provider and paid policy; plain which 
     'Home:          ~/.codex-work',
     'Provider:      ChatGPT subscription',
     'Paid Gateway:  disabled',
+    'Login:         none',
+    'Launch:        blocked (login_required)',
   ])
 })
 
@@ -371,6 +429,14 @@ test('logs --harness codex keeps only h=codex lines', async () => {
   await logs(['--harness', 'codex'], p.ctx as CommandCtx)
   assert.equal(p.out.length, 2)
   assert.ok(p.out.every((l) => l.includes(' h=codex ')))
+})
+
+test('logs --harness rejects anything but codex', async (t) => {
+  const err = t.mock.method(console, 'error', () => {})
+  const codes: number[] = []
+  await logs(['--harness', 'claude'], { config: config(), print: () => {}, exit: (n: number) => { codes.push(n) } } as CommandCtx)
+  assert.deepEqual(codes, [2])
+  assert.match(String(err.mock.calls[0]?.arguments[0]), /only --harness codex is tagged in the log/)
 })
 
 test('status CODEX section: local login state, unknown quota, gateway policy, older router shows —', () => {
@@ -397,7 +463,7 @@ test('doctor codex checks: version, per-identity login, distinct homes, paid pol
   assert.deepEqual(codexBits(config(), { pathEnv: bin, exec }).map((r) => `${r.level} ${r.text}`), [
     'ok Codex CLI 0.166.0',
     'ok personal: ~/.codex-personal, ChatGPT login',
-    'warn work: no ChatGPT login in ~/.codex-work. From a work repo run: barrito exec codex -- login',
+    'warn work: no ChatGPT login in ~/.codex-work. Run: BARRITO_IDENTITY=work barrito exec codex -- login',
     'ok Codex homes are distinct',
     'ok Codex paid Gateway disabled for every identity',
   ])
@@ -406,4 +472,12 @@ test('doctor codex checks: version, per-identity login, distinct homes, paid pol
   const shared = codexBits(config({ work: { codex: { home: path.join(tmp, '.codex-personal') } } }), { pathEnv: bin, exec })
   assert.ok(shared.some((r) => r.level === 'fail' && r.text.startsWith("work: Codex home resolves to personal's home")))
   assert.deepEqual(codexBits(config(), { pathEnv: path.join(tmp, 'none'), exec }), []) // not installed: nothing to check
+  const gated = codexBits(config({ work: { codex: { allow_gateway: true } } }), { pathEnv: bin, exec })
+  assert.ok(gated.some((r) => r.level === 'fail' && r.text.startsWith('paid Gateway for work is missing daily_gateway_usd, gateway_model') && r.text.includes('[identities.work.codex]')))
+  // a legacy ~/.codex login nobody points at gets a note; pointing an identity at it clears the note
+  mkdirSync(path.join(tmp, '.codex'))
+  writeFileSync(path.join(tmp, '.codex', 'config.toml'), 'model = "o3"\n')
+  const legacy = /\.codex holds a Codex login or config that barrito does not use automatically/
+  assert.ok(codexBits(config(), { pathEnv: bin, exec }).some((r) => r.level === 'warn' && legacy.test(r.text)))
+  assert.ok(!codexBits(config({ work: { codex: { home: '~/.codex' } } }), { pathEnv: bin, exec }).some((r) => legacy.test(r.text)))
 })

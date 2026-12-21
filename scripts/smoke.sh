@@ -64,7 +64,7 @@ grep -q 'exec codex -- "\$@"' "$tmp/shims/codex"
 grep -q 'no ChatGPT login' "$tmp/codex.txt"
 grep -q STUB "$tmp/codex.txt" && { echo "smoke: codex ran without a login"; exit 1; }
 (cd "$tmp/repo" && "$B" exec codex --gateway -- exec hi > "$tmp/codex.txt" 2>&1) && { cat "$tmp/codex.txt"; echo "smoke: paid codex was not refused"; exit 1; }
-grep -q 'paid Gateway is disabled for ci' "$tmp/codex.txt"
+grep -q 'paid Gateway for ci is missing allow_gateway' "$tmp/codex.txt"
 mkdir -p "$tmp/home/.codex-ci"
 echo '{"auth_mode":"chatgpt","tokens":{}}' > "$tmp/home/.codex-ci/auth.json"
 (cd "$tmp/repo" && OPENAI_API_KEY=sk-leak "$tmp/shims/codex" exec hi) | grep -q "STUB CODEX_HOME=$tmp/home/.codex-ci OPENAI_API_KEY=unset"

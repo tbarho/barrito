@@ -12,7 +12,7 @@ import * as service from '../service/index.ts'
 import { cached, refresh } from '../catalog.ts'
 import { scan, runGit } from '../graft.ts'
 import { account, loginCommand } from '../claude.ts'
-import { auth, codexOf } from '../codex.ts'
+import { auth, codexOf, loginCmd, orphan } from '../codex.ts'
 import { detect, keyringRefs, probe } from '../detect.ts'
 import type { ClaudeAccount } from '../detect.ts'
 import { create as createBackup } from '../backup.ts'
@@ -317,7 +317,7 @@ export default async (argv: string[], ctx: Ctx & { io?: Io }): Promise<void> => 
   const codexInstalled = detected.agents.some((a) => a.name === 'codex')
   const codexRow = (identity: Identity): string => {
     const cx = codexOf(identity)
-    const login = auth(cx.home).mode === 'chatgpt' ? `${ui.mark('ok')} ChatGPT login` : `${ui.mark('warn')} not logged in: barrito exec codex -- login (from a ${identity.id} repo)`
+    const login = auth(cx.home).mode === 'chatgpt' ? `${ui.mark('ok')} ChatGPT login` : `${ui.mark('warn')} not logged in: ${loginCmd(identity.id)}`
     return `${short(cx.home)}  ${login}  ${c.dim(`paid Gateway ${cx.allow_gateway ? 'allowed with --gateway' : 'off'}`)}`
   }
   let share = true
@@ -365,6 +365,8 @@ export default async (argv: string[], ctx: Ctx & { io?: Io }): Promise<void> => 
       share = await ask(`share rules/skills/agents from ${short(identity.share_from)}?`)
     }
   }
+  const legacyCodex = codexInstalled ? orphan({ identities: draft }) : null
+  if (legacyCodex) ui.note(legacyCodex)
   // project histories sitting in another identity's dir are invisible to /resume —
   // resolved per project by remote → path → default, exactly like the router
   const historyMoves = outstanding({ default: defaultId, identities: draft, graft: current.graft }, { fs })

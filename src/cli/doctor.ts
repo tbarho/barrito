@@ -16,7 +16,7 @@ import { rcOf } from '../detect.ts'
 import { latest, read as readManifest } from '../backup.ts'
 import { base, fetchJson, nudges, parse as parseStatus, port } from './status.ts'
 import { account } from '../claude.ts'
-import { auth, codexOf, twin } from '../codex.ts'
+import { auth, codexOf, gates, loginCmd, missing, orphan, twin, unknownAuth } from '../codex.ts'
 import { outstanding } from '../history.ts'
 import { create } from '../ui.ts'
 import type { Term } from '../ui.ts'
@@ -335,6 +335,15 @@ const historyCheck = (config: Config | null): DoctorCheck | null => {
   return { level: 'warn', text: `${n} project histor${n === 1 ? 'y lives' : 'ies live'} in another identity's dir (/resume can't see ${n === 1 ? 'it' : 'them'}) — barrito history sync` }
 }
 
+// a missing config file or a BARRITO_IDENTITY nobody configured silently resolves to nothing
+export const configBits = (config: Config | null, env: NodeJS.ProcessEnv): DoctorCheck[] => {
+  const identities = config?.identities ?? {}
+  const want = env.BARRITO_IDENTITY
+  if (Object.keys(identities).length && (!want || identities[want])) return []
+  const text = missing({ identities }, { id: want ?? '-', rule: want ? 'env' : 'default', detail: null }).replace(/^barrito: /, '')
+  return [{ level: 'fail', text }]
+}
+
 // Codex readiness is independent of Claude and Gateway keys: home isolation, login mode, paid policy
 export const codexBits = (config: Config | null, { pathEnv, exec = quiet, read }: { pathEnv?: string; exec?: Exec; read?: (f: string) => string }): DoctorCheck[] => {
   const bin = find('codex', config)?.bin ?? 'codex'
@@ -362,17 +371,20 @@ export const codexBits = (config: Config | null, { pathEnv, exec = quiet, read }
     const a = auth(c.home, read)
     const home = tilde(c.home)
     if (a.mode === 'chatgpt') out.push({ level: 'ok', text: `${id}: ${home}, ChatGPT login` })
-    if (a.mode === 'none') out.push({ level: 'warn', text: `${id}: no ChatGPT login in ${home}. From a ${id} repo run: barrito exec codex -- login` })
-    if (a.mode === 'apikey') out.push({ level: 'fail', text: `${id}: ${home} holds an API key login (billed separately). Run barrito exec codex -- logout, then -- login` })
-    if (a.mode === 'unknown') out.push({ level: 'fail', text: `${id}: cannot read the login mode in ${home}/auth.json. Run barrito exec codex -- login status` })
+    if (a.mode === 'none') out.push({ level: 'warn', text: `${id}: no ChatGPT login in ${home}. Run: ${loginCmd(id)}` })
+    if (a.mode === 'apikey') out.push({ level: 'fail', text: `${id}: ${home} holds an API key login (billed separately). Run: ${loginCmd(id, 'logout')}, then ${loginCmd(id)}` })
+    if (a.mode === 'unknown') out.push({ level: 'fail', text: `${id}: cannot read the login mode in ${home}/auth.json. ${unknownAuth(id, c.home)}` })
     const file = path.join(c.home, 'auth.json')
     try { if (fs.statSync(file).mode & 0o077) out.push({ level: 'warn', text: `${id}: ${tilde(file)} is readable by others. Run: chmod 600 ${tilde(file)}` }) } catch {}
     const prior = a.account ? accounts.get(a.account) : undefined
     if (prior) out.push({ level: 'warn', text: `${prior} + ${id} are logged in to the same ChatGPT account; log one out and back in with the right account` })
     if (a.account) accounts.set(a.account, id)
-    if (c.allow_gateway && !(c.daily_gateway_usd > 0 && c.gateway_model)) out.push({ level: 'fail', text: `${id}: codex.allow_gateway needs daily_gateway_usd > 0 and gateway_model` })
+    const fix = c.allow_gateway ? gates(id, c) : null
+    if (fix) out.push({ level: 'fail', text: fix.replace(/^barrito: /, '') })
   }
   if (ids.length > 1 && !ids.some((i) => twin(config, i.id))) out.push({ level: 'ok', text: 'Codex homes are distinct' })
+  const note = orphan(config)
+  if (note) out.push({ level: 'warn', text: note })
   const paid = ids.filter((i) => codexOf(i).allow_gateway).map((i) => i.id)
   out.push(paid.length
     ? { level: 'warn', text: `Codex paid Gateway allowed for ${paid.join(', ')} (only with barrito exec codex --gateway)` }
@@ -401,6 +413,7 @@ export const diagnose = async (
   }
 
   const results = [shimsFirst(pathEnv), shimsPresent(config, pathEnv), await router(config, { fetch: f, exec, pf })]
+  results.push(...configBits(config, env))
   if (pf === 'darwin') {
     const legacyLine = legacy(exec)
     if (legacyLine) results.push(legacyLine)

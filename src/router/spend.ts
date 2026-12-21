@@ -6,7 +6,7 @@ const round = (n: number) => Math.round(n * 1e6) / 1e6
 
 type Days = Record<string, Record<string, number>>
 
-// USD for one request; cache creation is priced at 1.25 × input
+// USD for one request; cache creation is priced at 1.25 × input, cache reads at input when the catalog has no read price
 export const cost = (p: Price, usage: Usage): number => {
   const {
     input_tokens: input = 0,
@@ -14,7 +14,7 @@ export const cost = (p: Price, usage: Usage): number => {
     cache_read_input_tokens: read = 0,
     cache_creation_input_tokens: created = 0,
   } = usage
-  return input * p.input + output * p.output + read * (p.input_cache_read ?? 0) + created * p.input * 1.25
+  return input * p.input + output * p.output + read * (p.input_cache_read ?? p.input) + created * p.input * 1.25
 }
 
 export const create = ({

@@ -123,7 +123,22 @@ test('grant: needs the control secret and an identity whose config allows paid C
     assert.equal(g.model, MODEL)
     assert.deepEqual([g.limit, g.remaining], [2, 2])
     assert.match(g.token, /^[0-9a-f]{48}$/)
+    assert.deepEqual((g as unknown as { codex: unknown }).codex, { allow_gateway: true, daily_gateway_usd: 2, gateway_model: MODEL })
     assert.equal(r.seen.length, 0)
+  } finally {
+    await r.stop()
+  }
+})
+
+test('grant: a budget below one request\'s minimum reservation is refused with the amount and reset time', async () => {
+  // 32k output tokens × $2/M = $0.064 minimum
+  const r = await boot({ handler: () => {}, limit: 0.05 })
+  try {
+    const res = await r.call('/codex/grant', { body: '{"identity":"personal"}', headers: { 'x-barrito-control': 'ctl' } })
+    assert.equal(res.status, 402)
+    const b = (await res.json()) as { error: { message: string }; codex: unknown }
+    assert.match(b.error.message, /\$0\.05 of its \$0\.05\/day .* minimum reservation of \$0\.06; resets \d{4}-/)
+    assert.deepEqual(b.codex, { allow_gateway: true, daily_gateway_usd: 0.05, gateway_model: MODEL })
   } finally {
     await r.stop()
   }
@@ -223,7 +238,7 @@ test('budget: concurrent requests that would exceed the daily limit get 402 and 
     await until(() => r.seen.length === 1)
     const second = await r.call('/v1/responses', { body: req(), headers: { authorization: `Bearer ${token}` } })
     assert.equal(second.status, 402)
-    assert.match(((await second.json()) as { error: { message: string } }).error.message, /cannot cover this request; no upstream request was sent/)
+    assert.match(((await second.json()) as { error: { message: string } }).error.message, /\$0\.10\/day, \$0\.04 left\) cannot cover this request's \$0\.06 reservation; resets \d{4}-\d\d-\d\dT[\d:.]+Z; no upstream request was sent/)
     assert.equal(r.seen.length, 1)
     assert.match(r.logs.at(-1)!, /→ local \(budget_exhausted\) 402 \d+ms h=codex cost_usd=0\.000000$/)
     held[0]!.end(events.join(''))
@@ -261,12 +276,16 @@ test('client abort cancels the upstream stream; unknown cost keeps the reservati
   }
 })
 
-test('missing terminal usage and upstream errors are passed through once, never retried, cost unknown', async () => {
+test('missing terminal usage is cost unknown; upstream JSON errors pass through once, never retried, and cost nothing', async () => {
   let n = 0
   const r = await boot({
     handler: (s) => {
       n++
       if (n === 1) return sse(s.res, events.slice(0, 2)) // stream ends without response.completed
+      if (n === 3) {
+        s.res.writeHead(500, { 'content-type': 'application/json' })
+        return s.res.end('{"error":{"type":"server_error","message":"boom"}}')
+      }
       s.res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '7' })
       s.res.end('{"error":{"type":"rate_limit","message":"slow down"}}')
     },
@@ -279,10 +298,15 @@ test('missing terminal usage and upstream errors are passed through once, never 
     assert.equal(b.status, 429)
     assert.equal(b.headers.get('retry-after'), '7')
     assert.match(await b.text(), /slow down/)
-    await until(() => r.logs.filter((l) => l.includes('/v1/responses')).length === 2)
-    assert.equal(n, 2)
-    assert.ok(r.logs.filter((l) => l.includes('/v1/responses')).every((l) => l.endsWith('cost_usd=unknown')))
-    assert.equal(r.cx.budget.today().personal?.unknownRequests, 2)
+    const c = await r.call('/v1/responses', { body: req(), headers: { authorization: `Bearer ${token}` } })
+    assert.equal(c.status, 500)
+    await c.text()
+    await until(() => r.logs.filter((l) => l.includes('/v1/responses')).length === 3)
+    assert.equal(n, 3)
+    assert.deepEqual(r.logs.filter((l) => l.includes('/v1/responses')).map((l) => l.split(' ').at(-1)), ['cost_usd=unknown', 'cost_usd=0.000000', 'cost_usd=0.000000'])
+    const t = r.cx.budget.today().personal!
+    assert.equal(t.unknownRequests, 1)
+    assert.equal(t.reservedMicros, 0)
   } finally {
     await r.stop()
   }

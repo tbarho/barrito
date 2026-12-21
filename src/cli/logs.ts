@@ -69,6 +69,10 @@ export default async (argv: string[], ctx: CommandCtx, { watch, on = (sig, fn) =
     args: argv,
     options: { f: { type: 'boolean' }, n: { type: 'string', default: '50' }, harness: { type: 'string' } },
   })
+  if (values.harness !== undefined && values.harness !== 'codex') {
+    console.error(`barrito: only --harness codex is tagged in the log, got "${values.harness}"`)
+    return ctx.exit(2)
+  }
   const file = paths.logs
   const n = Math.max(0, Number(values.n) || 50)
   // --harness codex keeps launch and router lines tagged h=codex

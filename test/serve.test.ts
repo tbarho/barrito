@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import serve from '../src/cli/serve.ts'
 import type { ServeOpts, ServerLike, StartArgs } from '../src/cli/serve.ts'
-import { startDetached, stopDetached, transformDefaults } from '../src/cli/serve.ts'
+import { models, startDetached, stopDetached, transformDefaults } from '../src/cli/serve.ts'
 import * as catalog from '../src/catalog.ts'
 import type { CommandCtx, Config, FetchJson, Identity, Spawn, Transforms } from '../src/types.ts'
 
@@ -466,4 +466,22 @@ test('stopDetached: invalid pidfile (pid 0 / -1 / non-integer) is removed, never
 
 test('stopDetached: no pidfile → false', async () => {
   assert.equal(await stopDetached({ statePath: process.env.BARRITO_STATE, fetch: statusFetch(1) }), false)
+})
+
+test('models: catalog.json is parsed once per change and still goes stale after maxAge', () => {
+  const state = path.join(tmp, 'state')
+  mkdirSync(state, { recursive: true })
+  const file = path.join(state, 'catalog.json')
+  const write = (id: string, fetchedAt = 1000) => writeFileSync(file, JSON.stringify({ fetchedAt, data: [{ id, name: id, type: 'language' }] }))
+  let t = 1000
+  const get = models(state, { maxAge: 100, now: () => t })
+  assert.deepEqual(get(), [])
+  write('a/one')
+  const first = get()
+  assert.equal(first[0]?.id, 'a/one')
+  assert.equal(get(), first) // same parse, not a re-read
+  write('a/three') // different size: reloaded
+  assert.equal(get()[0]?.id, 'a/three')
+  t = 1101
+  assert.deepEqual(get(), [])
 })
