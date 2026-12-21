@@ -124,6 +124,9 @@ test('ci writes config, shims, GITHUB_PATH/ENV and starts the router detached', 
     identity: 'ci',
   }))
   assert.equal(existsSync(path.join(base, 'shims', 'claude')), true)
+  // CI gets the managed Codex shim and no paid Codex policy
+  assert.equal(cfg.identities.ci?.codex, undefined)
+  assert.match(readFileSync(path.join(base, 'shims', 'codex'), 'utf8'), / exec codex -- "\$@"/)
 
   assert.equal(started.length, 1)
   assert.equal(started[0]?.port, 4141)

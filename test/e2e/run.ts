@@ -3,11 +3,12 @@
 // temp HOME and random ports — never touches the real HOME, Keychain, shims,
 // LaunchAgents or port 4141.
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import '../setup.ts'
 import { isAlive } from '../../src/cli/serve.ts'
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
@@ -46,6 +47,78 @@ const run = async (args: string[], env: NodeJS.ProcessEnv): Promise<{ code: numb
     p.on('error', reject)
     p.on('close', (code) => resolve({ code: code ?? -1, out, err }))
   })
+
+// a real runner applies $GITHUB_ENV to later steps
+const stopEnvOf = (env: NodeJS.ProcessEnv, githubEnv: string): NodeJS.ProcessEnv => ({
+  ...env,
+  ...readFileSync(githubEnv, 'utf8').split('\n').reduce<Record<string, string>>((memo, line) => {
+    const at = line.indexOf('=')
+    if (at > 0) memo[line.slice(0, at)] = line.slice(at + 1)
+    return memo
+  }, {}),
+})
+
+// stands in for codex: reports its env, and with a barrito provider sends one Responses request like Codex 0.166.0 does
+const CODEX_STUB = `#!/usr/bin/env node
+const args = process.argv.slice(2)
+const e = process.env
+console.log('STUB home=' + e.CODEX_HOME + ' openai_key=' + (e.OPENAI_API_KEY ?? 'unset') + ' openai_base=' + (e.OPENAI_BASE_URL ?? 'unset') + ' token=' + (e.BARRITO_CODEX_TOKEN ? 'set' : 'unset'))
+console.log('args=' + args.join(' '))
+const base = /base_url="([^"]+)"/.exec(args.join(' '))?.[1]
+const model = /^model="(.+)"$/.exec(args.find((a) => a.startsWith('model=')) ?? '')?.[1]
+if (base) {
+  const res = await fetch(base + '/responses', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + e.BARRITO_CODEX_TOKEN }, body: JSON.stringify({ model, stream: true, input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] }] }) })
+  const text = await res.text()
+  console.log('responses=' + res.status + ' completed=' + text.includes('response.completed') + ' token=' + e.BARRITO_CODEX_TOKEN)
+}
+`
+
+// a router whose config explicitly allows paid Codex: grant → token → /v1/responses → fake Gateway → budget → revoke
+const paidCodex = async ({ tmp, up, env: base, entries }: { tmp: string; up: string; env: NodeJS.ProcessEnv; entries: () => Promise<Entry[]> }): Promise<void> => {
+  const dir = path.join(tmp, 'paid')
+  const state = path.join(dir, 'state')
+  mkdirSync(state, { recursive: true })
+  const port = await freePort()
+  const config = path.join(dir, 'config.toml')
+  writeFileSync(config, [
+    `port = ${port}`,
+    'default = "personal"',
+    '[identities.personal]',
+    `claude_config_dir = "${path.join(dir, '.claude')}"`,
+    'keychain.gateway = "env:AI_GATEWAY_API_KEY"',
+    '[identities.personal.codex]',
+    `home = "${path.join(dir, '.codex-personal')}"`,
+    'allow_gateway = true',
+    'daily_gateway_usd = 1',
+    'gateway_model = "openai/e2e-model"',
+    '',
+  ].join('\n'))
+  writeFileSync(path.join(state, 'catalog.json'), JSON.stringify({ fetchedAt: Date.now(), data: [{ id: 'openai/e2e-model', name: 'E2E', type: 'language', pricing: { input: '0.000001', output: '0.000002', input_cache_read: '0.0000001' } }] }))
+  const log = path.join(dir, 'barrito.log')
+  const env: NodeJS.ProcessEnv = { ...base, BARRITO_CONFIG: config, BARRITO_STATE: state, BARRITO_LOG: log, BARRITO_PORT: String(port), BARRITO_IDENTITY: 'personal', BARRITO_SHIMS: path.join(dir, 'shims') }
+  const served = await run(['serve', '--detach'], env)
+  that(served.code === 0, `(f) serve --detach exited ${served.code}:\n${served.out}${served.err}`)
+  const pid = (JSON.parse(readFileSync(path.join(state, 'barrito.pid'), 'utf8')) as { pid: number }).pid
+  try {
+    const before = (await entries()).filter((e) => e.path === '/v1/responses').length
+    const r = await run(['exec', 'codex', '--gateway', '--', 'exec', 'hi'], env)
+    that(r.code === 0, `(f) paid launch exited ${r.code}:\n${r.out}${r.err}`)
+    that(r.err.includes('barrito: PAID GATEWAY | personal | openai/e2e-model') && r.err.includes('Budget: $1.00/day | remaining: $1.00'), `(f) paid notice:\n${r.err}`)
+    that(r.out.includes('responses=200 completed=true'), `(f) Responses SSE through the router:\n${r.out}`)
+    const hits = (await entries()).filter((e) => e.path === '/v1/responses')
+    that(hits.length === before + 1, `(f) exactly one paid request, got ${hits.length - before}`)
+    that(hits.at(-1)?.headers.authorization === 'Bearer fake', `(f) Gateway sees the real key, not the grant: ${hits.at(-1)?.headers.authorization}`)
+    const lines = readFileSync(log, 'utf8')
+    that(/personal POST \/v1\/responses openai\/e2e-model → gateway \(explicit\) 200 \d+ms h=codex stream=sse in=1200 cached=400 out=180 cost_usd=0\.001200/.test(lines), `(f) request log:\n${lines}`)
+    const spend = JSON.parse(readFileSync(path.join(state, 'codex-spend.json'), 'utf8')) as { identities: Record<string, { spentMicros: number; reservedMicros: number }> }
+    that(spend.identities.personal?.spentMicros === 1200 && spend.identities.personal.reservedMicros === 0, `(f) codex-spend.json: ${JSON.stringify(spend)}`)
+    const token = /token=([0-9a-f]{48})/.exec(r.out)?.[1]
+    const replay = await fetch(`http://127.0.0.1:${port}/v1/responses`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify({ model: 'openai/e2e-model', input: 'hi' }) })
+    that(replay.status === 403, `(f) grant revoked when codex exits: ${replay.status}`)
+  } finally {
+    try { process.kill(pid, 'SIGKILL') } catch { /* already gone */ }
+  }
+}
 
 const main = async (): Promise<void> => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'barrito-e2e-'))
@@ -201,17 +274,45 @@ const main = async (): Promise<void> => {
     that(proxied.length === 1, `(c) proxy hit count ${proxied.length}`)
     that(proxied[0]!.headers.authorization === 'Bearer fake', `(c) upstream sees the key, not the handle: "${proxied[0]!.headers.authorization}"`)
 
+    // ── (d) Codex: legacy handles and ungranted requests never reach the paid Gateway ──
+    const responsesHits = async (): Promise<number> => (await entries()).filter((e) => e.path === '/v1/responses').length
+    const legacy = await fetch(`${router}/gateway/v1/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer barrito:ci' },
+      body: JSON.stringify({ model: 'openai/e2e-model', input: 'hi' }),
+    })
+    that(legacy.status === 403, `(d) legacy /gateway/v1/responses status ${legacy.status}`)
+    const bare = await fetch(`${router}/v1/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer barrito:ci', 'x-barrito-identity': 'ci' },
+      body: JSON.stringify({ model: 'openai/e2e-model', input: 'hi' }),
+    })
+    that(bare.status === 403, `(d) ungranted /v1/responses status ${bare.status}`)
+
+    // ── (e) Codex subscription mode under barrito ci: isolated home, no login → stop, never paid ──
+    const stubs = path.join(tmp, 'stubs')
+    mkdirSync(stubs, { recursive: true })
+    writeFileSync(path.join(stubs, 'codex'), CODEX_STUB, { mode: 0o755 })
+    const ciEnv: NodeJS.ProcessEnv = { ...stopEnvOf(env, files.githubEnv), PATH: `${stubs}:${process.env.PATH}`, OPENAI_API_KEY: 'sk-must-not-leak', OPENAI_BASE_URL: `${router}/gateway/v1` }
+    const paidCi = await run(['exec', 'codex', '--gateway', '--', 'exec', 'hi'], ciEnv)
+    that(paidCi.code === 2 && paidCi.err.includes('paid Gateway for ci is missing allow_gateway'), `(e) ci --gateway refused:\n${paidCi.err}`)
+    const noLogin = await run(['exec', 'codex', '--', 'exec', 'hi'], ciEnv)
+    that(noLogin.code === 2 && noLogin.err.includes('no ChatGPT login') && !noLogin.out.includes('STUB'), `(e) no login stops before codex:\n${noLogin.out}${noLogin.err}`)
+    const codexHome = path.join(home, '.codex-ci')
+    mkdirSync(codexHome, { recursive: true, mode: 0o700 })
+    writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', tokens: { account_id: 'acct-ci' } }), { mode: 0o600 })
+    const sub = await run(['exec', 'codex', '--', 'exec', 'hi'], ciEnv)
+    that(sub.code === 0, `(e) subscription launch exited ${sub.code}:\n${sub.err}`)
+    that(sub.out.includes(`STUB home=${codexHome} openai_key=unset openai_base=unset token=unset`), `(e) child env isolated:\n${sub.out}`)
+    that(sub.out.includes('args=-c model_provider="openai" -c cli_auth_credentials_store="file" exec hi'), `(e) native provider pinned:\n${sub.out}`)
+    that(sub.err.includes('barrito: ci | Codex | ChatGPT subscription | paid Gateway off'), `(e) launch notice on stderr:\n${sub.err}`)
+    that(await responsesHits() === 0, '(d/e) zero paid Responses requests in every subscription and refusal path')
+    await waitFile(files.log, 'event=exit cost_usd=na')
+
     // ── stop: step summary + teardown, and the router must actually be gone ──
     // a real runner applies $GITHUB_ENV to later steps — `ci stop` gets its
     // BARRITO_* dirs the same way, not from anything this test preset
-    const stopEnv: NodeJS.ProcessEnv = {
-      ...env,
-      ...readFileSync(files.githubEnv, 'utf8').split('\n').reduce<Record<string, string>>((memo, line) => {
-        const at = line.indexOf('=')
-        if (at > 0) memo[line.slice(0, at)] = line.slice(at + 1)
-        return memo
-      }, {}),
-    }
+    const stopEnv = stopEnvOf(env, files.githubEnv)
     const stop = await run(['ci', 'stop'], stopEnv)
     that(stop.code === 0, `barrito ci stop exited ${stop.code}\nstdout:\n${stop.out}\nstderr:\n${stop.err}`)
     that(stop.out.includes('| Identity | Tier | Max 5h | Max 7d | Resets | API today |'), `stop printed the markdown table:\n${stop.out}`)
@@ -228,7 +329,9 @@ const main = async (): Promise<void> => {
     try { answers = (await fetch(`${router}/health`)).ok } catch { answers = false }
     that(!answers, 'router port is closed')
 
-    console.log('e2e ok — direct, quota fallback, gateway proxy, ci stop summary')
+    await paidCodex({ tmp, up, env: { ...process.env, HOME: home, PATH: `${stubs}:${process.env.PATH}`, AI_GATEWAY_API_KEY: 'fake', BARRITO_GATEWAY: up }, entries })
+
+    console.log('e2e ok — direct, quota fallback, gateway proxy, codex subscription + paid gate, ci stop summary')
   } finally {
     fakeUpstream.kill('SIGKILL')
     if (routerPid != null) {

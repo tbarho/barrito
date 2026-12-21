@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { create } from '../src/router/spend.ts'
+import { cost, create } from '../src/router/spend.ts'
+import * as catalog from '../src/catalog.ts'
 import type { Price } from '../src/types.ts'
 
 const dir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'barrito-spend-'))
@@ -24,6 +25,12 @@ test('cost math: input + output + cache read + cache creation at 1.25× input', 
   })
   const usd = 1000 * 3e-6 + 100 * 15e-6 + 500 * 0.3e-6 + 200 * 3e-6 * 1.25
   assert.equal(spend.today().personal, usd)
+})
+
+test('a catalog entry without input_cache_read prices cached reads at input, not free', () => {
+  const p = catalog.price([{ id: 'openai/x', name: 'x', type: 'language', pricing: { input: '0.000002', output: '0.000008' } }], 'openai/x')
+  assert.equal(p?.input_cache_read, null)
+  assert.equal(cost(p!, { input_tokens: 100, cache_read_input_tokens: 1000 }), 100 * 2e-6 + 1000 * 2e-6)
 })
 
 test('unpriced (direct) models cost nothing', () => {

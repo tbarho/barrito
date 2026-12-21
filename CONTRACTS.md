@@ -197,6 +197,32 @@ Template vars: `{gateway}` = `http://127.0.0.1:<port>/gateway`, `{handle}` = `ba
 
 `realBin`: first executable on PATH outside the shims dir — never a barrito shim (marker check) and never ourselves (`--self`).
 
+## `src/codex.ts` (owner: C)
+
+```ts
+export const UNSET: string[]                                          // inherited vars removed from every Codex child env
+export const codexOf = (identity) => CodexConfig                       // defaults: home ~/.codex-<id>, mode subscription, allow_gateway false, daily_gateway_usd 0
+export const canonical = (p) => string                                 // realpath of the longest existing prefix
+export const twin = (config, id) => string | null                      // another identity with the same canonical home
+export const auth = (home, read?) => { mode: 'chatgpt' | 'apikey' | 'none' | 'unknown', account: string | null }  // reads auth.json fields, never returns secrets
+export const inspect = (args) => { error: string | null, cd: string | null }  // refuses provider/login-store/profile overrides; -C/--cd target
+export const subcommand = (args) => string                             // first positional, skipping values of -c/-C/-m/-s/-a/-i (long forms too)
+export const loginCmd = (id, sub = 'login') => string                  // BARRITO_IDENTITY=<id> barrito exec codex -- <sub>
+export const gates = (id, codex) => string | null                      // all missing paid Gateway settings + paste-ready TOML; shared by plan, which, doctor
+export const missing = (config, resolution) => string                  // no config / unknown BARRITO_IDENTITY / unknown identity message
+export const orphan = (config) => string | null                        // note when ~/.codex holds auth.json or config.toml no identity uses
+export const env = (id, home) => { env, unset }
+export const plan = ({ config, cwd, args, gateway?, env?, who?, read? }) => { ok: true, launch: CodexLaunch, codex, auth, rule } | { ok: false, id, reason, error }
+```
+
+`plan` is the single Codex launch policy; `barrito exec codex` (src/cli/exec.ts `codex()`) is its only launching caller (`which --harness codex` runs it without spawning) and `templates/codex-shim.sh` only calls `barrito exec <bin> -- "$@"`. Subscription launches prepend `-c model_provider="openai" -c cli_auth_credentials_store="file"` and stop on `none`/`apikey`/`unknown` login (except `login`, `logout`, `help`, `--help`, `--version` …). Gateway launches need `allow_gateway`, `daily_gateway_usd > 0`, `gateway_model` and a non-default identity rule (reported together by `gates()`), and add a `barrito` provider (`base_url=http://127.0.0.1:<port>/v1`, `env_key=BARRITO_CODEX_TOKEN`, `wire_api="responses"`, `supports_websockets=false`). `[harness.codex]` with `env`/`level` is refused. Config: `[identities.<id>.codex]` validated in `src/config.ts` (`checkCodex`), `home` expanded on load and collapsed on save.
+
+## `src/router/codex.ts` + `budget.ts` (owner: A)
+
+`POST /codex/grant { identity }` and `POST /codex/revoke { token }` need `x-barrito-control: <secret>` (serve writes it to `<state>/codex-control`, 0600, fresh per start). A grant is `{ id, model = codex.gateway_model, exp = now + 12h }`, in memory only. `/v1/responses*` → `responses()`: Bearer grant required (403), WebSocket upgrade 426, only `POST /v1/responses`, body model must equal the grant's (403), price must be valid (402), budget reservation `ceil((bodyBytes × input + (max_output_tokens ?? 32000) × output) × 1e6)` micros (402 `budget_exhausted` / `budget_unavailable`), then one un-retried `hop()` to `<gateway>/v1/responses` with the identity key, bytes forwarded untouched (no transforms). Grant refuses 402 `budget_exhausted` when remaining budget is below `32000 × output` (message carries the reservation and the next local-midnight reset as ISO). Grant replies (200 and errors) carry `codex: { allow_gateway, daily_gateway_usd, gateway_model }`, the router's loaded view, so `exec` can flag a router running an older config. On done: settle with `cost(price, usage)`, `0` for a non-2xx non-SSE reply, or `null` (a 2xx or stream without terminal usage keeps the reservation as spent), `spend.record` when usage is known, log `… → gateway (explicit) <status> <ms>ms h=codex [stream=sse] [in= cached= out=] [outcome=aborted] cost_usd=<6dp|unknown>`. `/gateway/v1/responses` is refused (403). `GET /status` adds `codex: { [id]: { mode, gatewayAllowed, gatewayToday, dailyLimit, reserved, unknownRequests, quota: null, resetAt: null } }` when the router has Codex wired.
+
+`budget.create({ statePath, now? })` → `{ reserve(id, micros, limitMicros) → Ticket | 'budget_exhausted' | 'budget_unavailable', settle(ticket, micros | null), today() }`. `<state>/codex-spend.json` = `{ version: 1, day, identities: { [id]: { spentMicros, reservedMicros, unknownRequests } } }`, written atomically on every change; corrupt or unwritable → every reservation refused until restart. Reservations found on load become spent (+1 unknown). Local-midnight rollover keeps in-flight reservations. The `spend.json` and `tiers.json` formats are unchanged; paid Codex usage is recorded in `spend.json` alongside other Gateway spend.
+
 ## `src/router/tiers.ts` (owner: B)
 
 ```ts
@@ -226,7 +252,7 @@ State persists to `<statePath>/tiers.json` (tmp + rename); garbage entries drop,
 
 `src/router/notify.ts` (owner: B): `export const notify = (title, message, { probe, exec, env, platform, group, out, err } = {}) => void` — never throws, never blocks (probes synchronously once per binary, then fires detached). `GITHUB_ACTIONS` → `::warning::` (or `::notice::` for "is back") workflow command — data escapes `%`, CR, LF; property values also `:` and `,`. Linux with `DISPLAY`/`WAYLAND_DISPLAY` → `notify-send -a barrito -i <templates/icon.png>`. darwin → `terminal-notifier -contentImage <templates/icon.png> -group barrito-<group>` if on PATH, else `osascript display notification` (no image; escapes `\`, `"`, `\n`, `\r`). Otherwise stderr. The icon ships as `templates/icon.png`, resolved via `root()`.
 
-`src/router/spend.ts` (owner: B): `export const create = ({ prices, statePath, now }) => Spend` with `spend.record(identityId, model, usage) → usd` and `spend.today() → { [id]: usd }` (per-day buckets in `<statePath>/spend.json`; a corrupt file is set aside). `prices(modelId) → { input, output, input_cache_read } | null` per-token USD numbers.
+`src/router/spend.ts` (owner: B): `export const create = ({ prices, statePath, now }) => Spend` with `spend.record(identityId, model, usage) → usd` and `spend.today() → { [id]: usd }` (per-day buckets in `<statePath>/spend.json`; a corrupt file is set aside). `prices(modelId) → { input, output, input_cache_read } | null` per-token USD numbers; `input_cache_read: null` (catalog has none) prices cached reads at `input`. `serve` parses `catalog.json` once per mtime/size change (`models(statePath)`), shared by spend and Codex prices.
 
 ## `src/router/transforms.ts` (owner: A)
 
@@ -274,7 +300,7 @@ export const refresh = async ({ fetch, key, statePath, fs, now, write = true }) 
    // GET <gateway>/v1/models (BARRITO_GATEWAY overrides the host), cache to <statePath>/catalog.json
 export const cached = ({ statePath, maxAge = 86400e3, now, fs, stale = false }) => CatalogModel[] | null  // sync read
 export const last = ({ statePath, fs }) => CatalogCache | null   // the cache at any age: { fetchedAt, data } | null
-export const price = (models, id) => { input, output, input_cache_read } | null  // per-token numbers; strips claude-code/ and [1m]
+export const price = (models, id) => { input, output, input_cache_read: number | null } | null  // per-token numbers; strips claude-code/ and [1m]
 export const bare = (id) => string             // strip 'claude-code/' prefix and '[1m]' suffix
 ```
 
@@ -332,6 +358,8 @@ Exports the tests script against:
 - `statusline`: ASCII only (tmux-safe), parts ` | `-separated — `src/glyphs.ts` is the single glyph map. Reads Claude Code's stdin JSON (`model.id`, `model.display_name`, `rate_limits`); the session's selected model is always first, then what actually answers: `work | Opus 5.5 | Max 3%` (max, % from `rate_limits.five_hour` else the snapshot util), `work | Opus 5.5 > GLM 5.3 (API) | Max resets 14:05` (rerouted bare model), `personal | GPT-6 Astra (API)` (explicit gateway pick, no arrow), `work | pin GLM 5.3 (API)` / `work | Opus 5.5 | Max 3% | pin max` (pins), `work | Opus 5.5` when the router is unreachable, and the token-saver tail (` | rtk | cave:<level>`, off parts omitted). Model label: `display_name`, else a pretty form of the id (strip `claude-code/` + provider prefix + `[1m]`; digit-digit hyphens become dots). `/status` fetch keeps the 50ms timeout; never throws.
 - `ci`: `flags(argv)` (identity/gateway-key/fallback/port/config/stop), `build(flags) → ConfigInput` (gateway keys must be `env:`/`file:` — CI has no keyring), `envLines`. Writes `$GITHUB_PATH`/`$GITHUB_ENV` with newline guards (nothing is written before every check passes), starts the router detached under `$RUNNER_TEMP`, waits for `/health`, prints a `::notice` when `CLAUDE_CODE_OAUTH_TOKEN` is absent. `ci stop` writes `status --markdown` to `$GITHUB_STEP_SUMMARY` and tears down — warnings only, never a failed job.
 - `init`: `Prompts` (injectable), `Io` (the outside world), `viaNpx(script, env)`. `--yes` takes every default; `--dry-run` writes nothing (cold catalog fetch goes through a no-write fs). Identities loop on "Add another identity?"; no keyring → `env:` refs; PATH block written via `src/detect.ts` `rcOf` (zsh/bash/fish), wrapped in `# >>> barrito >>>` markers that `uninstall` removes whole. The token-savers step (rtk + caveman prompts, defaults `rtk` on / `caveman` lite) runs only when the config file has no `[transforms]` table — existing values win; `plan()` (src/migrate.ts) diffs `transforms` in its canon (global table and per-identity, via `identities`), so a missing table plans its own config write — `load()` injects the defaults, so init hands `existing` to `plan()` as the file holds it.
+
+`templates/codex-shim.sh` (owner: C) is used for the `codex` harness instead: `exec __BARRITO__ exec __BIN__ -- "$@"`. `barrito env --harness codex --self …` (a pre-policy shim) exits 2 with a regenerate hint.
 
 `templates/shim.sh` (owner: C) — `__BARRITO__` bakes absolute node + barrito paths at generation time, `__HARNESS__` the harness name:
 

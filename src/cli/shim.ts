@@ -65,10 +65,10 @@ export const writeShims = ({
   })
   if (foreign.length && !force) return { written: [], refused: foreign.map(({ file }) => file) }
 
-  const shimTemplate = fs.readFileSync(join(root(), 'templates', 'shim.sh'), 'utf8')
+  const template = (name: string): string => fs.readFileSync(join(root(), 'templates', name === 'codex' ? 'codex-shim.sh' : 'shim.sh'), 'utf8')
   const paths = resolved.reduce<string[]>((memo, { name, harness }) => {
     const file = join(dir, harness.bin)
-    fs.writeFileSync(file, shimTemplate.replaceAll('__BARRITO__', bake(bin, node)).replaceAll('__HARNESS__', name))
+    fs.writeFileSync(file, template(name).replaceAll('__BARRITO__', bake(bin, node)).replaceAll('__HARNESS__', name).replaceAll('__BIN__', harness.bin))
     fs.chmodSync(file, 0o755)
     print(`wrote ${file}`)
     memo.push(file)

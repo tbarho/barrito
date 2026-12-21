@@ -1,19 +1,21 @@
 import { parseArgs } from 'node:util'
 import { spawn as cpSpawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
-import { mkdirSync, openSync, closeSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { mkdirSync, openSync, closeSync, readFileSync, rmSync, writeFileSync, existsSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { paths } from '../paths.ts'
 import * as keychain from '../keychain/index.ts'
 import * as tiers from '../router/tiers.ts'
 import * as spend from '../router/spend.ts'
 import * as transforms from '../router/transforms.ts'
+import * as budget from '../router/budget.ts'
+import * as codex from '../router/codex.ts'
 import { notify } from '../router/notify.ts'
 import * as catalog from '../catalog.ts'
 import { start as startServer } from '../router/server.ts'
 import { create as createLog } from '../log.ts'
 import { tail } from './logs.ts'
-import type { CommandCtx, Config, Exec, FetchJson, Keychain, Log, Spawn, Spend, Tiers, TransformState, Transforms, Upstreams } from '../types.ts'
+import type { CatalogModel, CodexRouter, CommandCtx, Config, Exec, FetchJson, Keychain, Log, Price, Spawn, Spend, Tiers, TransformState, Transforms, Upstreams } from '../types.ts'
 
 const DAY = 86400e3
 
@@ -26,6 +28,7 @@ export interface StartArgs {
   log: Log
   upstreams: Upstreams
   transforms: Transforms
+  codex?: CodexRouter
 }
 
 export interface ServerLike {
@@ -91,6 +94,37 @@ const statusPid = async (fetch: FetchJson, port: number): Promise<number | null>
   } catch {
     return null
   }
+}
+
+// paid Codex budgets price every input token at the highest context tier
+export const codexPrice = (models: CatalogModel[], id: string): Price | null => {
+  const p = catalog.price(models, id)
+  if (!p) return null
+  const tiers = models.find((m) => m.id === catalog.bare(id))?.pricing?.input_tiers ?? []
+  return { ...p, input: Math.max(p.input, ...tiers.map((t) => Number(t.cost))) }
+}
+
+// catalog.json parsed once per change (mtime + size, so the daily refresh's rename reloads it), not per request
+export const models = (statePath: string, { maxAge = DAY, now = Date.now }: { maxAge?: number; now?: () => number } = {}): (() => CatalogModel[]) => {
+  let key = ''
+  let cache: ReturnType<typeof catalog.last> = null
+  return () => {
+    let st
+    try { st = statSync(path.join(statePath, 'catalog.json')) } catch { return [] }
+    const k = `${st.mtimeMs}:${st.size}`
+    if (k !== key) [key, cache] = [k, catalog.last({ statePath })]
+    return cache && now() - cache.fetchedAt <= maxAge ? cache.data : []
+  }
+}
+
+// the control secret lets only this user's barrito processes mint paid Codex grants
+const controlSecret = (statePath: string): string => {
+  const secret = randomBytes(32).toString('hex')
+  const file = path.join(statePath, 'codex-control')
+  mkdirSync(statePath, { recursive: true })
+  rmSync(file, { force: true })
+  writeFileSync(file, secret, { mode: 0o600 })
+  return secret
 }
 
 // ── detached mode: spawn `barrito serve` in the background, wait for its pidfile ──
@@ -254,11 +288,17 @@ export default async (argv: string[], ctx: CommandCtx, opts: ServeOpts = {}): Pr
   const log = createLog({ file: paths.logs })
   // tiers speaks (title, message, group); the desktop notifier takes its opts object
   const t = tiers.create({ config, statePath, notify: (title, message, group) => notify(title, message, { group }) })
+  const priced = models(statePath)
   const s = spend.create({
-    prices: (id: string) => catalog.price(catalog.cached({ statePath }) || [], id),
+    prices: (id: string) => catalog.price(priced(), id),
     statePath,
   })
   const tx = opts.transforms ?? transforms.create({ defaults: transformDefaults(config), statePath })
+  const cx = codex.create({
+    secret: controlSecret(statePath),
+    budget: budget.create({ statePath }),
+    prices: (id: string) => codexPrice(priced(), id),
+  })
   const kc = opts.keychain ?? keychain
 
   // refresh the catalog once a day with the first identity's gateway key; never crash the router
@@ -277,6 +317,7 @@ export default async (argv: string[], ctx: CommandCtx, opts: ServeOpts = {}): Pr
     keychain: kc,
     log,
     transforms: tx,
+    codex: cx,
     upstreams: opts.upstreams ?? {
       direct: process.env.BARRITO_DIRECT || 'https://api.anthropic.com',
       gateway: process.env.BARRITO_GATEWAY || 'https://ai-gateway.vercel.sh',

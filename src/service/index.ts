@@ -74,3 +74,9 @@ export const restart = (o: { exec?: Exec } = {}): void => {
   if (linux()) return systemd.restart(o)
   launchd.run(o.exec, ['kickstart', '-k', `gui/${launchd.uid()}/${label}`])
 }
+
+// the command a user runs to restart whichever router is running (service or detached)
+export const restartCmd = (o: { exec?: Exec } = {}): string => {
+  if (!status(o).running) return 'barrito stop && barrito serve --detach'
+  return linux() ? `systemctl --user restart ${systemd.unit}` : `launchctl kickstart -k gui/${launchd.uid()}/${label}`
+}

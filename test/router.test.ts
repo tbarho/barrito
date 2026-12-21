@@ -875,7 +875,7 @@ test('/gateway: unknown or missing handle → 401', async () => {
   }
 })
 
-test('/gateway proxy records usage: OpenAI names mapped to Anthropic, Anthropic kept', async () => {
+test('/gateway proxy records usage: OpenAI names mapped to Anthropic (cached tokens not double-counted), Anthropic kept', async () => {
   const spend = fakeSpend()
   let n = 0
   const cap = capture((e) => {
@@ -894,7 +894,7 @@ test('/gateway proxy records usage: OpenAI names mapped to Anthropic, Anthropic 
     assert.equal(openai.status, 200)
     await openai.text()
     assert.deepEqual(spend.calls, [
-      { id: 'work', model: 'openai/gpt-6', usage: { input_tokens: 11, output_tokens: 22, cache_read_input_tokens: 4 } },
+      { id: 'work', model: 'openai/gpt-6', usage: { input_tokens: 7, output_tokens: 22, cache_read_input_tokens: 4 } },
     ])
     const anthropic = await call(r.port, '/gateway/v1/chat/completions', { body: '{"model":"zai/glm-5.3"}', headers: gwHeaders })
     assert.equal(anthropic.status, 200)

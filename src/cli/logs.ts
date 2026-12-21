@@ -67,11 +67,18 @@ export const follow = (
 export default async (argv: string[], ctx: CommandCtx, { watch, on = (sig, fn) => process.on(sig, fn), interval, write }: LogsOpts = {}): Promise<void> => {
   const { values } = parseArgs({
     args: argv,
-    options: { f: { type: 'boolean' }, n: { type: 'string', default: '50' } },
+    options: { f: { type: 'boolean' }, n: { type: 'string', default: '50' }, harness: { type: 'string' } },
   })
+  if (values.harness !== undefined && values.harness !== 'codex') {
+    console.error(`barrito: only --harness codex is tagged in the log, got "${values.harness}"`)
+    return ctx.exit(2)
+  }
   const file = paths.logs
   const n = Math.max(0, Number(values.n) || 50)
-  const lines = tail(file, n)
+  // --harness codex keeps launch and router lines tagged h=codex
+  const tag = values.harness ? ` h=${values.harness}` : ''
+  const keep = (l: string): boolean => !tag || l.includes(`${tag} `) || l.endsWith(tag)
+  const lines = tail(file, tag ? Number.MAX_SAFE_INTEGER : n)?.filter(keep).slice(-n) ?? null
   if (lines === null) {
     console.error(`barrito: no logs yet at ${file} — is the router running?`)
     return ctx.exit(1)
@@ -79,7 +86,8 @@ export default async (argv: string[], ctx: CommandCtx, { watch, on = (sig, fn) =
   lines.forEach((l) => ctx.print(l))
   if (!values.f) return
 
-  const stop = follow(file, { print: write ?? ((s) => process.stdout.write(s)), watch, interval })
+  const out = write ?? ((s: string) => process.stdout.write(s))
+  const stop = follow(file, { print: tag ? (s) => out(s.split('\n').filter((l) => l && keep(l)).map((l) => `${l}\n`).join('')) : out, watch, interval })
   const quit = () => {
     stop()
     ctx.exit(0)

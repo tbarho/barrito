@@ -142,11 +142,11 @@ export const json = (res: ServerResponse, status: number, obj: unknown): void =>
 export const fail = (res: ServerResponse, status: number, type: string, message: string): void =>
   json(res, status, { type: 'error', error: { type, message } })
 
-export const line = (log: Log, t0: number, { id = '-', method, path, model = '-', to = 'local', reason = '-', status, transforms }: LineInfo): void =>
+export const line = (log: Log, t0: number, { id = '-', method, path, model = '-', to = 'local', reason = '-', status, transforms, extra }: LineInfo): void =>
   log(
     `${new Date().toISOString()} ${id} ${method} ${path} ${model || '-'} → ${to} (${reason}) ${status} ${
       Date.now() - t0
-    }ms${transforms ? ` t=${transforms}` : ''}`,
+    }ms${transforms ? ` t=${transforms}` : ''}${extra ? ` ${extra}` : ''}`,
   )
 
 const iso = (at: number): string => new Date(at < 1e12 ? at * 1000 : at).toISOString()
@@ -167,18 +167,19 @@ const put = (usage: Usage, key: keyof Usage, v: unknown): void => {
   if (n !== undefined) usage[key] = n
 }
 
-// OpenAI usage names → Anthropic names; Anthropic-shaped usage passes through (validated)
+// OpenAI usage names → Anthropic names; Anthropic-shaped usage passes through (validated).
+// OpenAI prompt_tokens / Responses input_tokens include cached tokens, Anthropic input_tokens does not
 const mapUsage = (u: unknown): Usage | null => {
   if (u == null || typeof u !== 'object') return null
   const r: Record<string, unknown> = u as Record<string, unknown>
-  if (r['prompt_tokens'] != null || r['completion_tokens'] != null) {
+  const details = r['prompt_tokens_details'] ?? r['input_tokens_details']
+  if (r['prompt_tokens'] != null || r['completion_tokens'] != null || details != null) {
     const usage: Usage = {}
-    put(usage, 'input_tokens', r['prompt_tokens'])
-    put(usage, 'output_tokens', r['completion_tokens'])
-    const details = r['prompt_tokens_details']
-    if (details != null && typeof details === 'object') {
-      put(usage, 'cache_read_input_tokens', (details as Record<string, unknown>)['cached_tokens'])
-    }
+    const cached = details != null && typeof details === 'object' ? num((details as Record<string, unknown>)['cached_tokens']) : undefined
+    const input = num(r['prompt_tokens'] ?? r['input_tokens'])
+    put(usage, 'input_tokens', input === undefined ? undefined : Math.max(0, input - (cached ?? 0)))
+    put(usage, 'output_tokens', r['completion_tokens'] ?? r['output_tokens'])
+    put(usage, 'cache_read_input_tokens', cached)
     return usage
   }
   const usage: Usage = {}
@@ -199,7 +200,8 @@ export const meter = (): Meter => {
     if (obj == null || typeof obj !== 'object') return
     const r: Record<string, unknown> = obj as Record<string, unknown>
     const msg = r['message'] as Record<string, unknown> | null | undefined
-    const found = [r['usage'], msg?.['usage']].map(mapUsage).filter((u): u is Usage => u !== null)
+    const response = r['response'] as Record<string, unknown> | null | undefined
+    const found = [r['usage'], msg?.['usage'], response?.['usage']].map(mapUsage).filter((u): u is Usage => u !== null)
     if (found.length) usage = found.reduce((memo, u) => ({ ...memo, ...u }), usage ?? {})
   }
   const data = (text: string): void => {

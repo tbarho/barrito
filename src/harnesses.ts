@@ -14,10 +14,8 @@ export const builtins: {
   'cursor-agent': Builtin
 } & Record<string, Builtin> = {
   claude: { bin: 'claude', level: 'full' },
-  codex: {
-    bin: 'codex', level: 'gateway',
-    env: { OPENAI_BASE_URL: '{gateway}/v1', OPENAI_API_KEY: '{handle}' },
-  },
+  // native ChatGPT login per identity; launch policy lives in src/codex.ts, never in env templates
+  codex: { bin: 'codex', level: 'native' },
   opencode: {
     bin: 'opencode', level: 'gateway',
     env: {
@@ -34,7 +32,7 @@ export const builtins: {
 
 // opencode's "vercel" provider only takes a base URL/key from opencode.json (values
 // support `{env:VAR}`), so the init worker merges this fragment; BARRITO_HANDLE carries
-// the router handle in env. Codex is assumed to honor OPENAI_BASE_URL/OPENAI_API_KEY.
+// the router handle in env.
 export const configFragments: {
   opencode: (opts?: { port?: number }) => {
     provider: { vercel: { npm: string; options: { baseURL: string; apiKey: string } } }

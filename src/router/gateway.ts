@@ -41,7 +41,7 @@ const codeOf = (err: unknown): string => {
 const STALE = new Set(['ECONNRESET', 'EPIPE', 'UND_ERR_SOCKET'])
 export const staleSocket = (err: unknown): boolean => STALE.has(codeOf(err))
 
-const hop = (url: string, req: IncomingMessage, headers: RawHeaders, body: Buffer | undefined, signal: AbortSignal): Promise<UpstreamResponse> =>
+export const hop = (url: string, req: IncomingMessage, headers: RawHeaders, body: Buffer | undefined, signal: AbortSignal): Promise<UpstreamResponse> =>
   new Promise((resolve, reject) => {
     const lib = url.startsWith('https:') ? https : http
     const out: http.OutgoingHttpHeaders = {}
@@ -131,6 +131,12 @@ export const proxy = async (
   if (!identity) {
     fail(res, 401, 'authentication_error', 'barrito: unknown handle — run barrito doctor')
     line(log, t0, { id: id || '-', method: req.method, path: req.url ?? '', to: 'gateway', status: 401 })
+    return
+  }
+  // a bare barrito:<id> handle is not paid-Codex consent; Responses traffic needs a launch grant
+  if (/^\/gateway\/v1\/responses(\/|\?|$)/.test(req.url ?? '')) {
+    fail(res, 403, 'permission_error', 'barrito: Codex Responses traffic needs an authorized paid launch: barrito exec codex --gateway')
+    line(log, t0, { id: id || '-', method: req.method, path: req.url ?? '', to: 'local', reason: 'legacy_codex', status: 403, extra: 'h=codex cost_usd=0.000000' })
     return
   }
   const abort = new AbortController()

@@ -96,6 +96,16 @@ describe('barrito shim (unit)', () => {
     assert.equal(fs.readlinkSync(join(dir, 'agent')), 'cursor-agent')
   })
 
+  test('codex gets the managed shim that delegates to barrito exec codex --', async (t) => {
+    const dir = tmp()
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+    await shim(['codex', '--dir', dir], ctx(config))
+    const body = fs.readFileSync(join(dir, 'codex'), 'utf8')
+    assert.ok(body.includes(MARKER))
+    assert.ok(body.includes(`exec ${baked()} exec codex -- "$@"`), body)
+    assert.ok(!body.includes('env --shell'))
+  })
+
   test('no args = all builtins + config harnesses', async (t) => {
     const dir = tmp()
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
@@ -209,14 +219,28 @@ describe('barrito env (unit)', () => {
     })
   })
 
-  test('--harness codex expands gateway templates', async (t) => {
+  test('--harness codex selects the isolated home and unsets inherited credentials', async (t) => {
     const bin = stubBin(tmp(), 'codex')
-    await withEnv(t, { BARRITO_IDENTITY: 'work', PATH: `${dirname(bin)}:/usr/bin:/bin`, BARRITO_SHIMS: tmp() }, async () => {
+    await withEnv(t, { BARRITO_IDENTITY: 'work', PATH: `${dirname(bin)}:/usr/bin:/bin`, BARRITO_SHIMS: tmp(), OPENAI_API_KEY: 'sk-leak' }, async () => {
       const c = ctx(config)
       await env(['--shell', '--harness', 'codex'], c)
       const out = c.lines.join('\n').split('\n')
-      assert.ok(out.includes("export OPENAI_BASE_URL='http://127.0.0.1:4141/gateway/v1'"))
-      assert.ok(out.includes("export OPENAI_API_KEY='barrito:work'"))
+      assert.ok(out.some((l) => /^export CODEX_HOME='.*\/\.codex-work'$/.test(l)), out.join('\n'))
+      for (const k of ['OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_API_KEY', 'BARRITO_CODEX_TOKEN']) assert.ok(out.includes(`unset ${k}`), k)
+      assert.ok(!out.join('\n').includes('sk-leak'))
+      assert.ok(!out.join('\n').includes('barrito:work'))
+    })
+  })
+
+  test('a stale codex shim (env --self) is refused with the regenerate command', async (t) => {
+    const err = t.mock.method(console, 'error', () => {})
+    const bin = stubBin(tmp(), 'codex')
+    await withEnv(t, { BARRITO_IDENTITY: 'work', PATH: `${dirname(bin)}:/usr/bin:/bin`, BARRITO_SHIMS: tmp() }, async () => {
+      const c = ctx(config)
+      await env(['--shell', '--harness', 'codex', '--self', '/x/codex'], c)
+      assert.equal(c.code, 2)
+      assert.deepEqual(c.lines, ['exit 2'])
+      assert.match(String(err.mock.calls[0]?.arguments[0]), /out of date.*barrito shim codex/)
     })
   })
 

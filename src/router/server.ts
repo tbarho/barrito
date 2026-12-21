@@ -1,7 +1,7 @@
 import http from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type {
-  Applied, Attempt, GatewayIdentity, Keys, Log, Parsed, Pin, RouterConfig, RouterTiers, Spend, StartOpts, TransformState, Transforms, Upstreams, UpstreamResponse,
+  Applied, Attempt, CodexRouter, GatewayIdentity, Keys, Log, Parsed, Pin, RouterConfig, RouterTiers, Spend, StartOpts, TransformState, Transforms, Upstreams, UpstreamResponse,
 } from '../types.ts'
 export type {
   Applied, Attempt, GatewayIdentity, Keys, LineInfo, Meter, Parsed, RouterConfig, SendOpts, StartOpts, TransformState, Transforms,
@@ -28,6 +28,7 @@ import {
   transformsLog,
 } from './routes.ts'
 import { keyring, noKey, proxy, send } from './gateway.ts'
+import * as codex from './codex.ts'
 import { create as createGate } from './gate.ts'
 import type { Gate } from './gate.ts'
 
@@ -46,6 +47,7 @@ export interface ServeCtx {
   t0: number
   maxBody: number
   gate: Gate
+  codex?: CodexRouter
 }
 
 // observe sees the raw chain entry; spend and logs see the catalog id
@@ -324,12 +326,17 @@ const serve = async (req: IncomingMessage, res: ServerResponse, ctx: ServeCtx): 
       spend: ctx.spend.today(),
       transforms: transformsStatus(ctx),
       rtk: ctx.transforms?.available() ?? false,
+      codex: codex.status(ctx.config, ctx.codex),
     })
     line(ctx.log, ctx.t0, { method: req.method, path, status: 200 })
     return
   }
   if (req.method === 'POST' && path === '/pin') return pin(req, res, ctx)
   if (req.method === 'POST' && path === '/transforms') return setTransforms(req, res, ctx)
+  if (req.method === 'POST' && path === '/codex/grant') return codex.grant(req, res, ctx)
+  if (req.method === 'POST' && path === '/codex/revoke') return codex.revoke(req, res, ctx)
+  // OpenAI Responses traffic is Codex's paid route; it must never reach the Claude path below
+  if (/^\/v1\/responses(\/|$)/.test(path)) return codex.responses(req, res, ctx)
   if (/^\/gateway(\/|$)/.test(req.url ?? '')) return proxy(req, res, ctx)
   if ((req.url ?? '').startsWith('/gateway')) {
     fail(res, 404, 'not_found_error', 'barrito: not found')
@@ -350,12 +357,13 @@ export const start = ({
   transforms,
   maxBody = 64 * 1024 * 1024,
   gate = createGate(),
+  codex: cx,
 }: StartOpts): http.Server => {
   const keys = keyring(keychain)
   const server = http.createServer((req, res) => {
     res.on('error', () => {})
     const t0 = Date.now()
-    serve(req, res, { config, tiers, spend, keys, log, upstreams, transforms, t0, maxBody, gate }).catch((error: unknown) => {
+    serve(req, res, { config, tiers, spend, keys, log, upstreams, transforms, t0, maxBody, gate, codex: cx }).catch((error: unknown) => {
       if (res.headersSent) return res.destroy()
       const status = error && typeof error === 'object' && 'status' in error ? (error as { status?: number }).status : undefined
       if (status) {

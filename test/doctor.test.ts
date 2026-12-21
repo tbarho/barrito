@@ -50,6 +50,14 @@ const shims = (marker = true) => {
     writeFileSync(path.join(real, bin), '#!/bin/sh\n')
     chmodSync(path.join(real, bin), 0o755)
   }
+  // each identity's isolated Codex home holds its own ChatGPT login
+  for (const id of ['work', 'personal']) codexLogin(id, { auth_mode: 'chatgpt', tokens: { account_id: `acct-${id}` } })
+}
+
+const codexLogin = (id: string, auth: unknown) => {
+  const home = path.join(tmp, `.codex-${id}`)
+  mkdirSync(home, { recursive: true, mode: 0o700 })
+  writeFileSync(path.join(home, 'auth.json'), JSON.stringify(auth), { mode: 0o600 })
 }
 
 const realDir = () => path.join(process.env.BARRITO_HOME ?? '', 'realbin')
@@ -115,6 +123,7 @@ const execOk = () => {
   return (bin: string, args: string[]) => {
     if (bin === '/bin/launchctl' && args[1]?.endsWith('com.tybarho.claude-router')) throw Object.assign(new Error('not loaded'), { status: 44 })
     if (bin === '/bin/launchctl' && args[1]?.endsWith('dev.barrito.router')) return 'state = running\npid = 7085\n'
+    if (bin.endsWith('/codex') && args[0] === '--version') return 'codex-cli 0.166.0\n'
     throw new Error(`unexpected: ${bin} ${args.join(' ')}`)
   }
 }
