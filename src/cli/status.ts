@@ -5,9 +5,9 @@ import { glyphs } from '../glyphs.ts'
 import * as catalog from '../catalog.ts'
 import { check, select } from '../models.ts'
 import { read as readSettings } from '../settings.ts'
-import { auth, codexOf } from '../codex.ts'
+import { auth, codexOf, readQuota } from '../codex.ts'
 import { realBin } from '../harnesses.ts'
-import type { Caveman, CatalogModel, ClaudeSettings, CommandCtx, Config, FetchJson, StatusData, StatusTransforms, TierSnapshot } from '../types.ts'
+import type { Caveman, CatalogModel, CodexQuota, CodexWindow, ClaudeSettings, CommandCtx, Config, FetchJson, StatusData, StatusTransforms, TierSnapshot } from '../types.ts'
 
 export const port = (config: Config | null): number => Number(process.env.BARRITO_PORT ?? config?.port ?? 4141)
 export const base = (config: Config | null): string => `http://127.0.0.1:${port(config)}`
@@ -105,25 +105,48 @@ export const parse = (v: unknown): StatusData | null => {
 
 const LOGIN = { chatgpt: 'ready', none: 'not logged in', apikey: 'API key (blocked)', unknown: 'unknown (blocked)' } as const
 
-// CODEX section: login is read locally (works with the router stopped); quota is never guessed
-export const codexTable = (config: Config, data: StatusData | null, { read }: { read?: (f: string) => string } = {}): string[] => {
+const span = (m: number | null, slot: string): string =>
+  m === null ? slot : m % 1440 === 0 ? `${m / 1440}d` : m % 60 === 0 ? `${m / 60}h` : `${m}m`
+
+// QUOTA cell: `5h 5% · 7d 3%`, one window if only one exists, unknown when nothing was read
+export const cellQuota = (q: CodexQuota | null | undefined): string => {
+  const w = ([[q?.primary, '5h'], [q?.secondary, '7d']] as [CodexWindow | null | undefined, string][])
+    .flatMap(([x, slot]) => x ? [`${span(x.windowDurationMins, slot)} ${Math.round(x.usedPercent)}%`] : [])
+  return w.length ? w.join(' · ') : 'unknown'
+}
+
+// live quota for logged-in ChatGPT identities only; never spawns the managed shim
+export const codexQuotas = async (
+  config: Config,
+  { read, pathEnv, timeoutMs }: { read?: (f: string) => string; pathEnv?: string; timeoutMs?: number } = {},
+): Promise<Record<string, CodexQuota | null>> => {
+  const bin = realBin('codex', { path: pathEnv })
+  const live = Object.entries(config.identities)
+    .map(([id, i]) => [id, codexOf({ ...i, id })] as const)
+    .filter(([, c]) => c.mode !== 'disabled' && auth(c.home, read).mode === 'chatgpt')
+  return Object.fromEntries(await Promise.all(live.map(async ([id, c]) => [id, await readQuota(c.home, { bin, id, timeoutMs })] as const)))
+}
+
+// CODEX section: login is read locally (works with the router stopped); quota is live or unknown, never guessed
+export const codexTable = (config: Config, data: StatusData | null, { read, quotas = {} }: { read?: (f: string) => string; quotas?: Record<string, CodexQuota | null> } = {}): string[] => {
   const head = ['IDENTITY', 'PROVIDER', 'LOGIN', 'QUOTA', 'GATEWAY', 'API TODAY']
-  const rows = Object.entries(config.identities).map(([id, identity]) => {
-    const c = codexOf({ ...identity, id })
+  const entries = Object.entries(config.identities).map(([id, identity]) => [id, codexOf({ ...identity, id })] as const)
+  const rows = entries.map(([id, c]) => {
     const off = c.mode === 'disabled'
     const today = data?.codex?.[id]?.gatewayToday
     return [
       id,
       off ? 'disabled' : 'ChatGPT',
       off ? '—' : LOGIN[auth(c.home, read).mode],
-      off ? '—' : 'unknown',
+      off ? '—' : cellQuota(quotas[id]),
       c.allow_gateway ? `$${c.daily_gateway_usd.toFixed(2)}/day` : 'disabled',
       today === undefined ? '—' : `$${today.toFixed(2)}`,
     ]
   })
   const widths = head.map((h, i) => Math.max(h.length, ...rows.map((r) => (r[i] ?? '').length)) + 3)
   const row = (cells: string[]): string => cells.map((c, i) => c.padEnd(widths[i] ?? 0)).join('').trimEnd()
-  return ['', 'CODEX', row(head), ...rows.map(row), '', 'Native subscription quota is available inside Codex.']
+  const lacking = entries.some(([id, c]) => c.mode !== 'disabled' && cellQuota(quotas[id]) === 'unknown')
+  return ['', 'CODEX', row(head), ...rows.map(row), ...(lacking ? ['', 'Native subscription quota is available inside Codex.'] : [])]
 }
 
 const showCodex = (config: Config, pathEnv?: string): boolean =>
@@ -235,7 +258,7 @@ export default async (argv: string[], ctx: CommandCtx, { pathEnv }: { pathEnv?: 
   if (!data) {
     if (values.markdown) return ctx.print('> barrito: router not running')
     console.error('router not running — barrito doctor')
-    if (!values.json && showCodex(ctx.config, pathEnv)) codexTable(ctx.config, null).forEach((line) => ctx.print(line))
+    if (!values.json && showCodex(ctx.config, pathEnv)) codexTable(ctx.config, null, { quotas: await codexQuotas(ctx.config, { pathEnv }) }).forEach((line) => ctx.print(line))
     return ctx.exit(1)
   }
   if (values.json) return ctx.print(JSON.stringify(data, null, 2))
@@ -243,7 +266,7 @@ export default async (argv: string[], ctx: CommandCtx, { pathEnv }: { pathEnv?: 
 
   table(ctx.config, parse(data), pc).forEach((line) => ctx.print(line))
   throttles(ctx.config, parse(data)).forEach((line) => ctx.print(pc.dim(line)))
-  if (showCodex(ctx.config, pathEnv)) codexTable(ctx.config, parse(data)).forEach((line) => ctx.print(line))
+  if (showCodex(ctx.config, pathEnv)) codexTable(ctx.config, parse(data), { quotas: await codexQuotas(ctx.config, { pathEnv }) }).forEach((line) => ctx.print(line))
 
   const models = catalog.cached({ statePath: paths.state })
   if (!models) return

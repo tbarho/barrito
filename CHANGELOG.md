@@ -19,6 +19,7 @@ Before 1.1.0, the `codex` shim exported `OPENAI_BASE_URL` and `OPENAI_API_KEY=ba
 
 ### Added
 
+- `barrito status` shows live Codex subscription quota per logged-in identity (`5h 5% · 7d 3%`) via the experimental `codex app-server --stdio`, with an `unknown` fallback.
 - `[identities.<id>.codex]` config: `home`, `mode` (`subscription` or `disabled`), `allow_gateway`, `daily_gateway_usd`, `gateway_model`. Invalid values are rejected when the config loads.
 - Managed `codex` shim that runs `barrito exec codex -- "$@"`, so the shim and `barrito exec codex` share one launch policy.
 - Launch safety checks: inherited OpenAI, Codex and Gateway credentials are removed from the Codex environment; the native provider and file login store are pinned; provider overrides (`-c model_provider…`, `--oss`, `--local-provider`, and Codex profiles via `-p`, `--profile` or `-c profile…`) are refused; two identities sharing one Codex home (symlinks included) are refused; an inherited `BARRITO_IDENTITY` that contradicts the repo's rules is refused; `-C <dir>` resolves the identity of the target repo.
@@ -44,6 +45,6 @@ Before 1.1.0, the `codex` shim exported `OPENAI_BASE_URL` and `OPENAI_API_KEY=ba
 
 ### Known limits
 
-- Subscription quota is shown as `unknown`; it lives inside Codex.
+- Subscription quota in `barrito status` comes from the experimental `codex app-server --stdio` and shows `unknown` if Codex is missing, slow (2.5s) or returns something unexpected.
 - The paid budget is a local estimate. Keep a spending limit on the Vercel team as the hard backstop.
 - Paid Codex has not yet been smoke-tested against the live Gateway; pick a `gateway_model` that Vercel serves on `/v1/responses` and run one small authorized test first.

@@ -5,11 +5,13 @@ import { spawnSync } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 import { load, save } from '../src/config.ts'
-import { auth, canonical, codexOf, inspect, plan, subcommand, twin, UNSET } from '../src/codex.ts'
+import { EventEmitter } from 'node:events'
+import { auth, canonical, codexOf, inspect, plan, readQuota, subcommand, twin, UNSET } from '../src/codex.ts'
+import type { QuotaChild } from '../src/codex.ts'
 import { codex as execCodex } from '../src/cli/exec.ts'
 import which from '../src/cli/which.ts'
 import logs from '../src/cli/logs.ts'
-import { codexTable } from '../src/cli/status.ts'
+import { cellQuota, codexQuotas, codexTable } from '../src/cli/status.ts'
 import { codexBits } from '../src/cli/doctor.ts'
 import { root } from '../src/paths.ts'
 import type { CommandCtx, Config, Identity, Resolution } from '../src/types.ts'
@@ -480,4 +482,97 @@ test('doctor codex checks: version, per-identity login, distinct homes, paid pol
   const legacy = /\.codex holds a Codex login or config that barrito does not use automatically/
   assert.ok(codexBits(config(), { pathEnv: bin, exec }).some((r) => r.level === 'warn' && legacy.test(r.text)))
   assert.ok(!codexBits(config({ work: { codex: { home: '~/.codex' } } }), { pathEnv: bin, exec }).some((r) => legacy.test(r.text)))
+})
+
+const RATE = { primary: { usedPercent: 5, windowDurationMins: 300, resetsAt: 1 }, secondary: { usedPercent: 3, windowDurationMins: 10080, resetsAt: 2 } }
+
+const fake = () => {
+  const child = Object.assign(new EventEmitter(), {
+    stdin: Object.assign(new EventEmitter(), { written: '', write(s: string) { this.written += s }, destroy() {} }),
+    stdout: Object.assign(new EventEmitter(), { destroy() {} }),
+    signals: [] as string[],
+    exitCode: null as number | null,
+    kill(sig?: string) { this.signals.push(sig ?? ''); return true },
+  })
+  const seen: { env?: NodeJS.ProcessEnv; args?: string[] } = {}
+  const spawn = (_b: string, args: string[], o: { env?: NodeJS.ProcessEnv }) => { seen.env = o.env; seen.args = args; return child as unknown as QuotaChild }
+  return { child, seen, spawn }
+}
+
+test('readQuota: chunked stdout, notification before id 2, sanitized env, child terminated', async () => {
+  process.env.OPENAI_API_KEY = 'sk-leak'
+  const f = fake()
+  const p = readQuota('/h', { bin: '/bin/codex', spawn: f.spawn })
+  const out = JSON.stringify({ id: 2, result: { rateLimits: RATE } }) + '\n'
+  f.child.stdout.emit('data', '{"method":"note","params":{}}\n{"id":1,"result":{}}\nnot json\n')
+  f.child.stdout.emit('data', out.slice(0, 20))
+  f.child.stdout.emit('data', out.slice(20))
+  assert.deepEqual(await p, { primary: { usedPercent: 5, windowDurationMins: 300, resetsAt: 1 }, secondary: { usedPercent: 3, windowDurationMins: 10080, resetsAt: 2 } })
+  delete process.env.OPENAI_API_KEY
+  assert.equal(f.seen.env?.OPENAI_API_KEY, undefined)
+  assert.ok(UNSET.every((k) => f.seen.env?.[k] === undefined))
+  assert.equal(f.seen.env?.CODEX_HOME, '/h')
+  assert.deepEqual(f.seen.args, ['-c', 'model_provider="openai"', '-c', 'cli_auth_credentials_store="file"', 'app-server', '--stdio'])
+  assert.match(f.child.stdin.written, /"method":"account\/rateLimits\/read"/)
+  assert.deepEqual(f.child.signals, ['SIGTERM'])
+})
+
+test('readQuota: no bin, bad payloads, rpc error, close, spawn error, and timeout all give null', async () => {
+  assert.equal(await readQuota('/h'), null)
+  for (const msg of [{ id: 2, result: {} }, { id: 2, result: { rateLimits: { primary: { usedPercent: 'x' }, secondary: null } } }, { id: 2, error: { code: -1, message: 'no' } }]) {
+    const f = fake()
+    const p = readQuota('/h', { bin: '/b', spawn: f.spawn })
+    f.child.stdout.emit('data', JSON.stringify(msg) + '\n')
+    assert.equal(await p, null)
+    assert.deepEqual(f.child.signals, ['SIGTERM'])
+  }
+  const closed = fake()
+  const c = readQuota('/h', { bin: '/b', spawn: closed.spawn })
+  closed.child.emit('close')
+  assert.equal(await c, null)
+  const boom = fake()
+  const e = readQuota('/h', { bin: '/b', spawn: boom.spawn })
+  boom.child.emit('error', new Error('ENOENT'))
+  assert.equal(await e, null)
+  assert.equal(await readQuota('/h', { bin: '/b', spawn: () => { throw new Error('x') } }), null)
+  const pipe = fake()
+  const s = readQuota('/h', { bin: '/b', spawn: pipe.spawn })
+  pipe.child.stdin.emit('error', new Error('EPIPE'))
+  assert.equal(await s, null)
+  const slow = fake()
+  assert.equal(await readQuota('/h', { bin: '/b', spawn: slow.spawn, timeoutMs: 5 }), null)
+  assert.deepEqual(slow.child.signals, ['SIGTERM'])
+})
+
+test('codexQuotas: only logged-in ChatGPT identities spawn the real codex, never the shim', async () => {
+  login('personal')
+  const bin = path.join(tmp, 'bin')
+  mkdirSync(bin)
+  const reply = JSON.stringify({ id: 2, result: { rateLimits: RATE } })
+  writeFileSync(path.join(bin, 'codex'), `#!/bin/sh\necho "$CODEX_HOME" >> ${tmp}/spawned\necho '${reply}'\nsleep 5\n`, { mode: 0o755 })
+  const q = await codexQuotas(config(), { pathEnv: bin, timeoutMs: 3000 })
+  assert.deepEqual(Object.keys(q), ['personal'])
+  assert.equal(q.personal?.primary?.usedPercent, 5)
+  assert.equal(readFileSync(path.join(tmp, 'spawned'), 'utf8'), `${path.join(tmp, '.codex-personal')}\n`)
+  assert.deepEqual(await codexQuotas(config({ personal: { codex: { mode: 'disabled' } as never } }), { pathEnv: bin }), {})
+})
+
+test('status QUOTA cell and footer', () => {
+  const w = (usedPercent: number, windowDurationMins: number | null) => ({ usedPercent, windowDurationMins, resetsAt: null })
+  assert.equal(cellQuota({ primary: w(4.6, 300), secondary: w(3, 10080) }), '5h 5% · 7d 3%')
+  assert.equal(cellQuota({ primary: null, secondary: w(3, 10080) }), '7d 3%')
+  assert.equal(cellQuota({ primary: w(1, null), secondary: w(2, null) }), '5h 1% · 7d 2%')
+  assert.equal(cellQuota({ primary: w(1, 45), secondary: w(2, 2880) }), '45m 1% · 2d 2%')
+  assert.equal(cellQuota({ primary: w(1, 120), secondary: null }), '2h 1%')
+  assert.equal(cellQuota(null), 'unknown')
+  login('personal')
+  login('work')
+  const quota = { primary: w(5, 300), secondary: w(3, 10080) }
+  const both = codexTable(config(), null, { quotas: { personal: quota, work: quota } })
+  assert.match(both[3] ?? '', /5h 5% · 7d 3%/)
+  assert.ok(!both.join('\n').includes('available inside Codex'))
+  assert.ok(codexTable(config(), null, { quotas: { personal: quota, work: null } }).join('\n').includes('available inside Codex'))
+  const off = codexTable(config({ work: { codex: { mode: 'disabled' } as never } }), null, { quotas: { personal: quota } })
+  assert.match(off[4] ?? '', /^work\s+disabled\s+—\s+—\s+disabled/)
+  assert.ok(!off.join('\n').includes('available inside Codex'))
 })
