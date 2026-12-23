@@ -1,9 +1,12 @@
 import fs from 'node:fs'
+import { spawn as nodeSpawn } from 'node:child_process'
+import type { ChildProcessByStdio, SpawnOptionsWithStdioTuple } from 'node:child_process'
+import type { Readable, Writable } from 'node:stream'
 import path from 'node:path'
 import { expand, paths } from './paths.ts'
 import { resolve } from './identity.ts'
 import { tilde } from './ui.ts'
-import type { CodexConfig, CodexLaunch, Config, Identity, Resolution } from './types.ts'
+import type { CodexConfig, CodexLaunch, CodexQuota, CodexWindow, Config, Identity, Resolution } from './types.ts'
 
 export type Auth = 'chatgpt' | 'apikey' | 'none' | 'unknown'
 
@@ -15,6 +18,9 @@ export const UNSET = [
 ]
 
 // subcommands that manage login or print help never need a stored login
+// pin the native provider and file-backed login so repo config or a shared OS keyring can't cross identities
+const SUB_PINS = ['-c', 'model_provider="openai"', '-c', 'cli_auth_credentials_store="file"'] as const
+
 const NO_LOGIN = new Set(['login', 'logout', 'help', 'completion', 'doctor', 'features', '-h', '--help', '-V', '--version'])
 const PROVIDER_KEY = /^(model_providers?|openai_base_url|chatgpt_base_url|cli_auth_credentials_store|profiles?)\b/
 // native options that take a value; the value is never the subcommand (-p/--profile is refused before this)
@@ -199,8 +205,70 @@ export const plan = ({ config, cwd, args, gateway = false, env: penv = process.e
     launch: {
       identity: r.id, mode: 'subscription', home: codex.home,
       ...env(r.id, codex.home),
-      // pin the native provider and file-backed login so repo config or a shared OS keyring can't cross identities
-      args: ['-c', 'model_provider="openai"', '-c', 'cli_auth_credentials_store="file"', ...args],
+      args: [...SUB_PINS, ...args],
     },
   }
+}
+
+const win = (v: unknown): CodexWindow | null => {
+  if (!isObj(v) || typeof v.usedPercent !== 'number' || !Number.isFinite(v.usedPercent)) return null
+  const n = (x: unknown): number | null => typeof x === 'number' && Number.isFinite(x) ? x : null
+  return { usedPercent: v.usedPercent, windowDurationMins: n(v.windowDurationMins), resetsAt: n(v.resetsAt) }
+}
+
+export type QuotaChild = Pick<ChildProcessByStdio<Writable, Readable, null>, 'stdin' | 'stdout' | 'on' | 'kill' | 'exitCode'>
+export interface QuotaOpts {
+  spawn?: (bin: string, args: string[], o: SpawnOptionsWithStdioTuple<'pipe', 'pipe', 'ignore'>) => QuotaChild
+  bin?: string | null
+  id?: string
+  timeoutMs?: number
+}
+
+// shortcut: `codex app-server` is experimental and its schema may change upstream; anything unexpected reads as unknown
+export const readQuota = (home: string, { spawn = (b, a, o) => nodeSpawn(b, a, o), bin, id = '', timeoutMs = 2500 }: QuotaOpts = {}): Promise<CodexQuota | null> => {
+  if (!bin) return Promise.resolve(null)
+  const scrub = env(id, home)
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, ...scrub.env }
+  scrub.unset.forEach((k) => delete childEnv[k])
+  if (!id) delete childEnv.BARRITO_IDENTITY
+  return new Promise((done) => {
+    let child: QuotaChild
+    try { child = spawn(bin, [...SUB_PINS, 'app-server', '--stdio'], { stdio: ['pipe', 'pipe', 'ignore'], env: childEnv }) } catch { return done(null) }
+    let buf = ''
+    let settled = false
+    const timer = setTimeout(() => finish(null), timeoutMs)
+    const finish = (q: CodexQuota | null): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      for (const p of [child.stdin, child.stdout]) try { p.destroy() } catch {}
+      try { child.kill('SIGTERM') } catch {}
+      if (child.exitCode === null) setTimeout(() => { try { child.kill('SIGKILL') } catch {} }, 500).unref()
+      done(q)
+    }
+    const line = (text: string): void => {
+      let m: unknown
+      try { m = JSON.parse(text) } catch { return }
+      if (!isObj(m) || m.id !== 2) return
+      const r = isObj(m.result) && isObj(m.result.rateLimits) ? m.result.rateLimits : null
+      const primary = win(r?.primary)
+      const secondary = win(r?.secondary)
+      finish(primary || secondary ? { primary, secondary } : null)
+    }
+    child.on('error', () => finish(null))
+    child.on('close', () => finish(null))
+    child.stdin.on('error', () => finish(null))
+    child.stdout.on('error', () => finish(null))
+    child.stdout.on('data', (d: Buffer | string) => {
+      buf += d
+      const parts = buf.split('\n')
+      buf = parts.pop() ?? ''
+      parts.forEach(line)
+    })
+    child.stdin.write([
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'barrito-status', version: '1.0' } } },
+      { jsonrpc: '2.0', method: 'initialized', params: {} },
+      { jsonrpc: '2.0', id: 2, method: 'account/rateLimits/read', params: null },
+    ].map((m) => JSON.stringify(m) + '\n').join(''))
+  })
 }

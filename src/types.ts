@@ -47,6 +47,9 @@ export interface Identity {
   codex?: Partial<CodexConfig>
 }
 
+export interface CodexWindow { usedPercent: number; windowDurationMins: number | null; resetsAt: number | null }
+export interface CodexQuota { primary: CodexWindow | null; secondary: CodexWindow | null }
+
 export interface CodexConfig {
   home: string
   mode: 'subscription' | 'disabled'
