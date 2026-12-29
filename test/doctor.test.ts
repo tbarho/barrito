@@ -135,6 +135,7 @@ const opts = (over: Partial<DiagnoseOpts> = {}): DiagnoseOpts => ({
   exec: execOk(),
   pathEnv: `${process.env.BARRITO_SHIMS}:${realDir()}:/usr/bin:/bin`,
   keychain: keychainOk,
+  claudeAuth: () => ({ loggedIn: true, loginExpiresAt: null }),
   ...over,
 })
 
@@ -160,6 +161,34 @@ test('all checks pass', async () => {
   assert.deepEqual(results.map((r) => r.level), Array(results.length).fill('ok'))
   assert.equal(texts(results).some((t) => t === 'ok router up 127.0.0.1:4141 (pid 7085, 3d)'), true)
   assert.equal(texts(results).some((t) => t === 'ok work: claude login · gateway key · cursor key'), true)
+})
+
+test('claude login fails when auth status says logged out (stale oauthAccount on disk)', async () => {
+  shims()
+  cacheCatalog()
+  const results = await diagnose(config(), opts({ claudeAuth: () => ({ loggedIn: false, loginExpiresAt: null }) }))
+  const line = results.find((r) => r.text.startsWith('work:'))
+  assert.equal(line?.level, 'fail')
+  assert.match(line?.text ?? '', /claude not logged in — BARRITO_IDENTITY=work barrito login/)
+})
+
+test('claude login expiry within 24h warns', async () => {
+  shims()
+  cacheCatalog()
+  const soon = new Date(Date.now() + 2 * 3_600_000).toISOString()
+  const results = await diagnose(config(), opts({ claudeAuth: () => ({ loggedIn: true, loginExpiresAt: soon }) }))
+  const line = results.find((r) => r.text.startsWith('work:'))
+  assert.equal(line?.level, 'warn')
+  assert.match(line?.text ?? '', /claude login expires soon/)
+})
+
+test('doctor CLI exits 1 when claude is logged out', async () => {
+  shims()
+  cacheCatalog()
+  const c = mkCtx(config())
+  await doctor([], c, opts({ claudeAuth: () => ({ loggedIn: false, loginExpiresAt: null }), term: { write: () => true, isTTY: false, columns: 80 } }))
+  assert.deepEqual(c.codes, [1])
+  assert.ok(c.printed.some((l) => l.includes('✗ work:') && l.includes('claude not logged in')))
 })
 
 test('default prints ✓ lines and exits 0 when nothing fails', async () => {
@@ -294,7 +323,7 @@ test('claude not logged in fails', async () => {
   cacheCatalog()
   const cfg = config()
   rmSync(path.join(cfg.identities.work?.claude_config_dir ?? '', '.claude.json'))
-  const results = await diagnose(cfg, opts())
+  const results = await diagnose(cfg, opts({ claudeAuth: () => ({ loggedIn: false, loginExpiresAt: null }) }))
   const line = results.find((r) => r.text.startsWith('work:'))
   assert.equal(line?.level, 'fail')
   assert.match(line?.text ?? '', /not logged in/)

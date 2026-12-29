@@ -15,7 +15,7 @@ import { read as readSettings } from '../settings.ts'
 import { rcOf } from '../detect.ts'
 import { latest, read as readManifest } from '../backup.ts'
 import { base, fetchJson, nudges, parse as parseStatus, port } from './status.ts'
-import { account } from '../claude.ts'
+import { account, authStatus, claudeLoginCmd, formatLoginExpiry, loginExpiryWarn, type ClaudeAuth } from '../claude.ts'
 import { auth, codexOf, gates, loginCmd, missing, orphan, twin, unknownAuth } from '../codex.ts'
 import { outstanding } from '../history.ts'
 import { create } from '../ui.ts'
@@ -33,6 +33,7 @@ export interface DiagnoseOpts {
   env?: Record<string, string | undefined>
   keyring?: (o: { exec?: Exec }) => boolean
   term?: Term
+  claudeAuth?: (dir: string) => ClaudeAuth
 }
 
 const real = (d: string): string | null => {
@@ -111,8 +112,6 @@ const legacy = (exec: Exec): DoctorCheck | null => {
   }
 }
 
-const loggedIn = (dir: string): boolean => account(dir).loggedIn
-
 // two identities on one Claude account bill the same Max plan — the split is silently gone
 export const sharedAccount = (config: Config | null, of: (dir: string) => { uuid: string | null; email: string | null } = account): DoctorCheck | null => {
   const byUuid = Object.entries(config?.identities ?? {}).reduce<Record<string, { email: string | null; ids: string[] }>>((memo, [id, identity]) => {
@@ -140,12 +139,16 @@ const read = (kc: Keychain, ref: string): { ok: boolean; missing: boolean; denie
   }
 }
 
-const identityBits = (kc: Keychain, id: string, identity: Identity): DoctorCheck => {
+const identityBits = (kc: Keychain, id: string, identity: Identity, claudeAuth: (dir: string) => ClaudeAuth): DoctorCheck => {
   const dirOk = Boolean(identity.claude_config_dir) && fs.existsSync(identity.claude_config_dir)
   const parts: Array<['ok' | 'warn' | 'fail', string]> = []
-  parts.push(dirOk && loggedIn(identity.claude_config_dir)
+  const auth = dirOk ? claudeAuth(identity.claude_config_dir) : { loggedIn: false, loginExpiresAt: null }
+  parts.push(dirOk && auth.loggedIn
     ? ['ok', 'claude login']
-    : ['fail', dirOk ? 'claude not logged in (claude /login)' : 'claude config dir missing'])
+    : ['fail', dirOk ? `claude not logged in — ${claudeLoginCmd(id)}` : 'claude config dir missing'])
+  if (auth.loggedIn && loginExpiryWarn(auth.loginExpiresAt)) {
+    parts.push(['warn', `claude login expires soon (${formatLoginExpiry(auth.loginExpiresAt)}) — ${claudeLoginCmd(id)}`])
+  }
   const gw = identity.keychain?.gateway
   if (gw) {
     const r = read(kc, gw)
@@ -402,6 +405,7 @@ export const diagnose = async (
     settings = { read: readSettings },
     env = process.env,
     keyring = ({ exec: e }) => platform() === 'linux' ? linuxKeyring({ exec: e }) : true,
+    claudeAuth: claudeAuthIn = (dir) => authStatus(dir, { home: home(), env, bin: realBin('claude', { path: pathEnv }) }),
   }: DiagnoseOpts = {},
 ): Promise<DoctorCheck[]> => {
   const pf = platform()
@@ -421,7 +425,7 @@ export const diagnose = async (
   if (pf === 'linux') results.push(...linuxBits(config, { exec, env, keyring }))
 
   for (const [id, identity] of Object.entries(config?.identities ?? {})) {
-    results.push(identityBits(kc, id, identity))
+    results.push(identityBits(kc, id, identity, claudeAuthIn))
     const url = baseUrl(config, settings.read, id, identity)
     if (url) results.push(url)
   }

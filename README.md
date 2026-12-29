@@ -263,9 +263,10 @@ Every command answers `--help` before doing anything. The CLI also answers `--ve
 | Command | Does |
 | --- | --- |
 | `barrito init [--dry-run] [--yes]` | Wizard: detect, identities, logins, fallback, graft, write everything. Prints the plan before writing. Re-run to edit; `--dry-run` writes nothing. |
-| `barrito status [--json] [--markdown]` | Tier per identity, Max 5h/7d usage, reset times, API spend today, plus a note per identity with throttled 429s passed to Claude Code today. `--json` dumps the raw router payload; `--markdown` renders the same table for step summaries. |
+| `barrito status [--json] [--markdown]` | Tier per identity, Max 5h/7d usage, reset times, API spend today, plus a note per identity with throttled 429s passed to Claude Code today. A CLAUDE table shows each identity's Claude Code login and `loginExpiresAt` when available. `--json` dumps the raw router payload; `--markdown` renders the same table for step summaries. |
 | `barrito which [path] [--json] [--harness codex]` | Identity for a path and the rule that matched (env, remote, path, default). `--harness codex` adds the Codex home, provider and paid policy. |
-| `barrito doctor [--json]` | PATH order, shims, service health, logins, secret refs, catalog drift, host restarts needed. Non-zero exit on any ✗. |
+| `barrito doctor [--json]` | PATH order, shims, service health, logins (Claude via `claude auth status`), secret refs, catalog drift, host restarts needed. Warns when Claude login expires within 24h. Non-zero exit on any ✗. |
+| `barrito login` | Run `claude auth login` for the resolved identity with the same `CLAUDE_CONFIG_DIR` rules as the claude shim (`unset` for the default `~/.claude` dir). |
 | `barrito history sync [--apply] [--json] [--include-unknown <identity>]` | Find project histories (sessions + memory) living in the wrong identity's Claude dir; dry run by default, `--apply` copies them (never moves or overwrites). |
 | `barrito pin <identity> <max\|model>` | Identity-wide default for every session. `max` never falls back. A model can be a full gateway id or a short suffix (`glm-5.3`); short names resolve against the cached catalog, preferring the identity's fallback chain, then the picker. Ambiguous or unknown names exit 2. |
 | `barrito unpin <identity>` | Clear the pin; the tier state machine decides again per request. |

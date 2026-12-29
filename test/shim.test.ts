@@ -335,6 +335,30 @@ describe('barrito env (unit)', () => {
 })
 
 describe('barrito exec (unit)', () => {
+  test('default claude_config_dir leaves CLAUDE_CONFIG_DIR unset in the child env', async (t) => {
+    const dir = tmp()
+    const home = join(dir, 'home')
+    fs.mkdirSync(join(home, '.claude'), { recursive: true })
+    const capture = join(dir, 'capture-cfg')
+    const bin = stubBin(dir, 'claude', `if [ -n "$CLAUDE_CONFIG_DIR" ]; then echo set > "$CAPTURE"; else echo unset > "$CAPTURE"; fi\nexit 0`)
+    const cfg: Config = {
+      ...config,
+      identities: {
+        work: {
+          ...config.identities.work!,
+          claude_config_dir: join(home, '.claude'),
+        },
+      },
+    }
+    const pathEnv = `${dirname(bin)}:/usr/bin:/bin`
+    await withEnv(t, { BARRITO_IDENTITY: 'work', HOME: home, PATH: pathEnv, BARRITO_SHIMS: tmp(), CAPTURE: capture }, async () => {
+      const c = ctx(cfg)
+      await exec(['claude'], c)
+      assert.equal(c.code, 0)
+      assert.equal(fs.readFileSync(capture, 'utf8').trim(), 'unset')
+    })
+  })
+
   test('runs the real bin with identity env; everything after the bin passes through untouched', async (t) => {
     const capture = join(tmp(), 'capture')
     const bin = stubBin(tmp(), 'claude', `printf '%s' "id=$BARRITO_IDENTITY base=$ANTHROPIC_BASE_URL args=$*" > "$CAPTURE"\nexit 42`)
