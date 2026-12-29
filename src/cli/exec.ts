@@ -4,6 +4,8 @@ import path from 'node:path'
 import { paths } from '../paths.ts'
 import { resolve } from '../identity.ts'
 import { builtins, find, envFor, realBin } from '../harnesses.ts'
+import { claudeChildEnv } from '../claude.ts'
+import { home } from '../paths.ts'
 import { missing, plan } from '../codex.ts'
 import { line } from '../router/routes.ts'
 import { create as createLog } from '../log.ts'
@@ -150,5 +152,8 @@ export default (async (argv: string[], ctx: CommandCtx): Promise<void> => {
     return ctx.exit(127)
   }
 
-  ctx.exit(await run(real, rest, { ...process.env, ...envFor(harness, identity, { config }) }))
+  const vars = envFor(harness, identity, { config })
+  let env: NodeJS.ProcessEnv = { ...process.env, ...vars }
+  if (harness.level === 'full' && identity.claude_config_dir) env = claudeChildEnv(identity.claude_config_dir, home(), env)
+  ctx.exit(await run(real, rest, env))
 }) satisfies CommandFn

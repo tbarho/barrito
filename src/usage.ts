@@ -13,7 +13,8 @@ duplicates. Prints a diff before writing anything.
   barrito init --dry-run    # show the diff, write nothing`,
   status: `usage: barrito status [--json] [--markdown]
 
-Tier per identity, Max 5h/7d utilization, reset times and API spend today.
+Tier per identity, Max 5h/7d utilization, reset times and API spend today,
+plus Claude login and expiry per identity (from \`claude auth status\`).
 --json dumps the raw router payload; --markdown renders the same table for step
 summaries.
 
@@ -29,9 +30,17 @@ provider and paid Gateway policy.
   doctor: `usage: barrito doctor [--json]
 
 Check PATH order, shims, router/service health, logins, keychain items, model
-catalog freshness, and hosts that need a restart. Exits non-zero on any ✗.
+catalog freshness, and hosts that need a restart. Claude login uses
+\`claude auth status\`, not just ~/.claude.json. Exits non-zero on any ✗.
 
   barrito doctor --json`,
+  login: `usage: barrito login
+
+Run Claude Code sign-in for the resolved identity, with the same
+CLAUDE_CONFIG_DIR handling the claude shim uses (unset for ~/.claude).
+
+  barrito login
+  BARRITO_IDENTITY=work barrito login`,
   keychain: `usage: barrito keychain own
        barrito keychain backups
        barrito keychain restore <service> [--from <ts>]

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { account, configDirEnv, loginCommand } from '../src/claude.ts'
+import { account, authStatus, claudeChildEnv, configDirEnv, loginCommand, loginExpiryWarn } from '../src/claude.ts'
 import { envFor, find } from '../src/harnesses.ts'
 import { sharedAccount } from '../src/cli/doctor.ts'
 import type { Config, Identity } from '../src/types.ts'
@@ -48,6 +48,29 @@ test('envFor never points the default identity at the hashed set-mode login', ()
     if (prev === undefined) delete process.env.BARRITO_HOME
     else process.env.BARRITO_HOME = prev
   }
+})
+
+test('authStatus uses claude auth status exit code and loginExpiresAt', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'barrito-claude-auth-'))
+  const bin = path.join(home, 'claude')
+  fs.writeFileSync(bin, '#!/bin/sh\nexit 1\n')
+  fs.chmodSync(bin, 0o755)
+  assert.deepEqual(authStatus(path.join(home, '.claude'), { home, bin, spawn: () => ({ status: 1, stdout: '{"loginExpiresAt":null}', stderr: '' }) }), { loggedIn: false, loginExpiresAt: null })
+  const exp = '2026-12-29T12:00:00.000Z'
+  assert.deepEqual(authStatus(path.join(home, '.claude'), { home, bin, spawn: () => ({ status: 0, stdout: JSON.stringify({ loginExpiresAt: exp }), stderr: '' }) }), { loggedIn: true, loginExpiresAt: exp })
+})
+
+test('claudeChildEnv unsets CLAUDE_CONFIG_DIR for the default dir', () => {
+  const env = claudeChildEnv('/h/.claude', '/h', { CLAUDE_CONFIG_DIR: '', FOO: '1' })
+  assert.equal('CLAUDE_CONFIG_DIR' in env, false)
+  assert.equal(env.FOO, '1')
+  assert.equal(claudeChildEnv('/h/.claude-personal', '/h', {}).CLAUDE_CONFIG_DIR, '/h/.claude-personal')
+})
+
+test('loginExpiryWarn is true under 24h', () => {
+  const t = Date.parse('2026-01-01T00:00:00.000Z')
+  assert.equal(loginExpiryWarn('2026-01-01T12:00:00.000Z', t), true)
+  assert.equal(loginExpiryWarn('2026-01-03T00:00:00.000Z', t), false)
 })
 
 test('doctor fails when two identities resolve to one Claude account', () => {

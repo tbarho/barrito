@@ -163,12 +163,26 @@ test('parse extracts transforms state and rtk availability', () => {
 test('status prints the table from a live /status server', async (t) => {
   const server = await statusServer()
   t.after(() => server.close())
-  const c = ctx(portOf(server))
-  await statusCmd([], c, { pathEnv: '' })
+  const dir = path.join(tmp, 'claude-work')
+  mkdirSync(dir, { recursive: true })
+  const c = ctx(portOf(server), {
+    identities: {
+      work: idn({ claude_config_dir: dir }),
+      personal: idn(),
+    },
+  })
+  await statusCmd([], c, {
+    pathEnv: '',
+    claudeAuth: () => ({ loggedIn: true, loginExpiresAt: null }),
+  })
   assert.deepEqual(c.printed, [
     'IDENTITY   TIER          MAX 5H   MAX 7D   RESETS   API TODAY  TRANSFORMS',
     `work       max           62%      41%      ${hhmm(resetA)}    $0.00      —`,
     'personal   ! glm-5.3     100%     88%      14:05    $1.84      —',
+    '',
+    'CLAUDE',
+    'IDENTITY   CLAUDE LOGIN   EXPIRES',
+    'work       logged in      —',
   ])
   assert.deepEqual(c.codes, [])
 })

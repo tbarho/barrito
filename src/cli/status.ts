@@ -5,7 +5,9 @@ import { glyphs } from '../glyphs.ts'
 import * as catalog from '../catalog.ts'
 import { check, select } from '../models.ts'
 import { read as readSettings } from '../settings.ts'
+import { authStatus, formatLoginExpiry, type ClaudeAuth } from '../claude.ts'
 import { auth, codexOf, readQuota } from '../codex.ts'
+import { home } from '../paths.ts'
 import { realBin } from '../harnesses.ts'
 import type { Caveman, CatalogModel, CodexQuota, CodexWindow, ClaudeSettings, CommandCtx, Config, FetchJson, StatusData, StatusTransforms, TierSnapshot } from '../types.ts'
 
@@ -125,6 +127,31 @@ export const codexQuotas = async (
     .map(([id, i]) => [id, codexOf({ ...i, id })] as const)
     .filter(([, c]) => c.mode !== 'disabled' && auth(c.home, read).mode === 'chatgpt')
   return Object.fromEntries(await Promise.all(live.map(async ([id, c]) => [id, await readQuota(c.home, { bin, id, timeoutMs })] as const)))
+}
+
+export const claudeAuthMap = (
+  config: Config,
+  { pathEnv, claudeAuth }: { pathEnv?: string; claudeAuth?: (dir: string) => ClaudeAuth } = {},
+): Record<string, ClaudeAuth> => {
+  const bin = realBin('claude', { path: pathEnv })
+  const check = claudeAuth ?? ((dir: string) => authStatus(dir, { home: home(), bin }))
+  return Object.fromEntries(
+    Object.entries(config.identities)
+      .flatMap(([id, i]) => i.claude_config_dir ? [[id, check(i.claude_config_dir)] as const] : []),
+  )
+}
+
+export const claudeTable = (config: Config, auths: Record<string, ClaudeAuth>): string[] => {
+  const entries = Object.entries(config.identities).filter(([, i]) => i.claude_config_dir)
+  if (!entries.length) return []
+  const head = ['IDENTITY', 'CLAUDE LOGIN', 'EXPIRES']
+  const rows = entries.map(([id]) => {
+    const a = auths[id]
+    return [id, a?.loggedIn ? 'logged in' : 'not logged in', a?.loggedIn ? formatLoginExpiry(a.loginExpiresAt ?? null) : '—']
+  })
+  const widths = head.map((h, i) => Math.max(h.length, ...rows.map((r) => (r[i] ?? '').length)) + 3)
+  const row = (cells: string[]): string => cells.map((c, i) => c.padEnd(widths[i] ?? 0)).join('').trimEnd()
+  return ['', 'CLAUDE', row(head), ...rows.map(row)]
 }
 
 // CODEX section: login is read locally (works with the router stopped); quota is live or unknown, never guessed
@@ -252,13 +279,17 @@ export const nudges = (
   return { missing, fresh }
 }
 
-export default async (argv: string[], ctx: CommandCtx, { pathEnv }: { pathEnv?: string } = {}): Promise<void> => {
+export default async (argv: string[], ctx: CommandCtx, { pathEnv = process.env.PATH, claudeAuth }: { pathEnv?: string; claudeAuth?: (dir: string) => ClaudeAuth } = {}): Promise<void> => {
   const { values } = parseArgs({ args: argv, options: { json: { type: 'boolean' }, markdown: { type: 'boolean' } } })
+  const auths = claudeAuthMap(ctx.config, { pathEnv, claudeAuth })
   const data = await fetchJson(`${base(ctx.config)}/status`)
   if (!data) {
     if (values.markdown) return ctx.print('> barrito: router not running')
     console.error('router not running — barrito doctor')
-    if (!values.json && showCodex(ctx.config, pathEnv)) codexTable(ctx.config, null, { quotas: await codexQuotas(ctx.config, { pathEnv }) }).forEach((line) => ctx.print(line))
+    if (!values.json) {
+      claudeTable(ctx.config, auths).forEach((line) => ctx.print(line))
+      if (showCodex(ctx.config, pathEnv)) codexTable(ctx.config, null, { quotas: await codexQuotas(ctx.config, { pathEnv }) }).forEach((line) => ctx.print(line))
+    }
     return ctx.exit(1)
   }
   if (values.json) return ctx.print(JSON.stringify(data, null, 2))
@@ -266,6 +297,7 @@ export default async (argv: string[], ctx: CommandCtx, { pathEnv }: { pathEnv?: 
 
   table(ctx.config, parse(data), pc).forEach((line) => ctx.print(line))
   throttles(ctx.config, parse(data)).forEach((line) => ctx.print(pc.dim(line)))
+  claudeTable(ctx.config, auths).forEach((line) => ctx.print(line))
   if (showCodex(ctx.config, pathEnv)) codexTable(ctx.config, parse(data), { quotas: await codexQuotas(ctx.config, { pathEnv }) }).forEach((line) => ctx.print(line))
 
   const models = catalog.cached({ statePath: paths.state })
